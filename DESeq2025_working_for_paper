@@ -1,0 +1,2595 @@
+---
+title: "DESeq2_NO-meta_6_Stresses"
+author: "Fei_Zheng"
+date: "2025-09-04"
+output: html_document
+---
+
+---
+title: "Arabidopsis_DEseq"
+author: "Fei_Zheng"
+date: "2025-07-16"
+output: html_document
+For 65 nuclear DT RNA in Arabidopsis, 52 of which located out of UTR.In these 52 candidates, 47 of which within the interval length 1600 bp range. For these 47 nuclear DT transcripts, I will use DESeq2 to analise the expression level under 7 treatment: 
+heat
+cold
+salt
+drough
+psudomono infection
+blue_light
+
+
+
+---
+# Setup
+```{r}
+library("DESeq2")
+library("apeglm")
+library(rtracklayer)
+library(readxl)
+library(magrittr)
+library(plyr)
+library(readr)
+library(reshape2)
+library(tidyverse)
+library(biomaRt)
+library(Rsamtools)
+library(data.table)
+library(GeneOverlap)
+library(GenomicRanges)
+library(GenomicAlignments)
+library(GenomicFeatures)
+library(ggplot2)
+library(ggrepel)
+library(ggVennDiagram)
+library(VennDiagram)
+library(eulerr)
+library(scales)
+library("vsn")
+library("pheatmap")
+library(patchwork)
+library(grid)
+```
+
+#Note for DESeq2:
+#1. Gene normolization method: median of ration: 
+#step1 get geometric mean: in one gene, count1*count2... then sqrt
+#step2 count/geometric mean
+#step3: get normaliztion factor: median of all count/geometric mean from all genes
+#2. estimating dispersions (variance):
+#Step1: useing Modified line estimate (draw a line around expressed gene count)
+#Step2: Shrink genes counts to the prediction of the curve ()
+#3. Summarize gene expression modole: General Linear models: y=b0 (control expression) + x(change)b1(treatment expression) so the fold change = log(b1/b0) this is how many folds change of the gene expression under treatment
+#4. Statistic: 
+#null hypo: no gene differential expressed
+#Statistic test: wald test(modified t-test)
+
+# DeSeq2 workflow:
+# 1. Load gene counts
+
+# 2. Do DeSeq2 (!!! Use unnomalized read counts from GRange or featureCounts !!!)
+
+# 3. Extract DT id from DeSeq2 result
+
+# 4. Combine two studies for each stress to do meta-analysis
+
+# 5. rbind the 5 meta-analysis result and filter padj < 0.05, log2fold change >= 1
+
+# 6. Plotting volcano plot and venn diagram
+
+# 7. Heat map
+
+######----- Part1. Generate Gene and Intergenic Information matrix -----#######
+### Load Genomic annotation and tRNA annotation
+```{r}
+gene.info.from.gff <- read_delim("F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Datasets2025/Arabidopsis_thaliana.TAIR10.60.gff3/Arabidopsis_thaliana.TAIR10.60.gff3", delim = "\t", col_names = FALSE) %>%
+  separate(col = X1, into = c("X1", "X2", "X3", "X4", "X5", "X6", "X7", "X8", "X9"), sep = "\t") %>%
+  dplyr::select(X1,X4,X5,X9,X7,X3) %>%
+  set_colnames(c("gene.chr", "gene.start", "gene.end", "gene.id", "gene.strand", "gene.biotype")) %>%
+  mutate(across(2:3, as.numeric)) %>%
+  arrange(gene.chr, gene.start)
+#Gene information
+gene.information <- gene.info.from.gff %>%
+  filter(gene.biotype == "gene") %>%
+  mutate(gene.id = sub(".*ID=gene:", "", gene.id), #gene id can be changed by using gene_id, transcript_id, or protein_id
+       gene.id = sub(";Name.*", "", gene.id),
+       gene.id = sub(";biotype=.*", "", gene.id)) %>%
+  mutate(across(2:3, as.numeric)) %>%
+  arrange(gene.chr, gene.end)
+```
+# tRNA information
+```linux
+cd /mnt/f/PhD_Research/1st_Chapter_DT/All_Genomes/Genomes
+tRNAscan-SE -E -b Arabidopsis_thaliana.TAIR10.dna.toplevel.fa #-E eukatory -b tab delim format output for downstream analysis
+mv ArThtRNA.bed /mnt/c/AAAStudy/PhD/1st_Chapter_DT/Phylogenetic/Arabidopsis/Essential_files/
+```
+# Loading tRNA information
+```{r}
+tRNA.info <- read_delim("C:/AAAStudy/PhD/1st_Chapter_DT/Phylogenetic/Arabidopsis/Essential_files/ArThtRNA.bed", delim = "\t", col_names = FALSE) %>%
+  dplyr::select(X1:X4, X6) %>%
+  mutate(across(2:3, as.numeric)) %>%
+  set_colnames(c("tRNA_chr", "tRNA_start", "tRNA_end", "tRNA_id","tRNA_strand")) %>%
+  arrange(tRNA_chr, tRNA_start)
+```
+# output the gene and tRNA information for bedtools use
+```{r}
+write.table(gene.information,
+            file = "C:/AAAStudy/PhD/1st_Chapter_DT/Phylogenetic/Arabidopsis/Essential_files/AT_Gene_Info.txt",
+            quote = FALSE, sep = "\t",
+            row.names = FALSE, col.names = FALSE)
+write.table(tRNA.info,
+            file = "C:/AAAStudy/PhD/1st_Chapter_DT/Phylogenetic/Arabidopsis/Essential_files/ATtRNA_sorted.txt",
+            quote = FALSE, sep = "\t",
+            row.names = FALSE, col.names = FALSE)
+```
+##  find closeest gene to an tRNA up and downstream
+#Before start, the genome file are needed.
+```linux
+# Make genome -g for bedtools
+cd /mnt/f/PhD_Research/1st_Chapter_DT/All_Genomes/Genomes
+samtools faidx Arabidopsis_thaliana.TAIR10.dna.toplevel.fa
+awk '{print $1 "\t" $2}' Arabidopsis_thaliana.TAIR10.dna.toplevel.fa.fai > AT_genome.txt
+mv AT_genome.txt /mnt/c/AAAStudy/PhD/1st_Chapter_DT/Phylogenetic/Arabidopsis/Essential_files/
+cd /mnt/c/AAAStudy/PhD/1st_Chapter_DT/Phylogenetic/Arabidopsis/Essential_files/
+# Bedtools closest:
+bedtools sort -i AT_Gene_Info.txt > AT_Gene_Info_sorted.txt
+bedtools closest -id -a ATtRNA_sorted.txt -b AT_Gene_Info_sorted.txt -g AT_genome.txt -D ref > AT_closest_tRNA_gene_upS.bed
+bedtools closest -iu -a ATtRNA_sorted.txt -b AT_Gene_Info_sorted.txt -g AT_genome.txt -D ref > AT_closest_tRNA_gene_downS.bed
+```
+# tRNA_gene_combination
+```{r}
+closest_tRNA_CDS.up <- read.delim("C:/AAAStudy/PhD/1st_Chapter_DT/Phylogenetic/Arabidopsis/Essential_files/AT_closest_tRNA_gene_upS.bed", header=FALSE)
+closest_tRNA_CDS.down <- read.delim("C:/AAAStudy/PhD/1st_Chapter_DT/Phylogenetic/Arabidopsis/Essential_files/AT_closest_tRNA_gene_downS.bed", header=FALSE)
+
+closest_tRNA_CDS <- rbind(closest_tRNA_CDS.up,closest_tRNA_CDS.down) %>% 
+  unique() %>% 
+  set_colnames(c("chr", "tRNA.start", "tRNA.end", "tRNA.id", "tRNA.strand",
+                 "gene.chr", "gene.start", "gene.end", "gene.id", "gene.strand",
+                 "gene.biotype", "distance")) %>%
+  dplyr::select(-gene.chr) %>%
+  mutate(tRNAFirst = tRNA.start < gene.start,
+         tRNA.upstream = ifelse(gene.strand == '+' & distance > 0, TRUE,
+                                ifelse(gene.strand == '-' & distance < 0, TRUE, FALSE)),
+         interval.length = ifelse(tRNAFirst == TRUE, 
+                                  (gene.start-1)-(tRNA.end+1)+1, (tRNA.start-1)-(gene.end+1)+1))
+```
+## subset proper distance (not overlapped) for tRNA-gene combination and add unique id to them
+#This pipeline is designed for non-stranded library, so only non-overlapped tRNA-gene combinations are considered as input. tRNA or gene id stand itself may cause issue for one match many, therefore, unique combination id is created.
+```{r}
+tRNA.CDS.combo <- closest_tRNA_CDS %>% 
+  filter(distance != 0) %>%
+  filter(interval.length != 0) %>%
+  filter(gene.start != -1) %>%
+  mutate(tRNA.id = as.character(tRNA.id),
+         gene.id = as.character(gene.id)) %>% 
+  split(f = seq(1, nrow(.))) %>% # break up the dataframe to one col one dataframe 
+  lapply(function(x){mutate(x, id = paste(sort(c(x$tRNA.id, x$gene.id)), collapse = "_"))}) %>%
+  bind_rows() %>% group_by(gene.id) %>% slice_min(n = 1, interval.length)%>%
+    ungroup()
+
+tRNA.CDS.combo <- tRNA.CDS.combo %>%
+mutate(gene.id = sub(".*ID=gene:", "", gene.id), #gene id can be changed by using gene_id, transcript_id, or protein_id
+       gene.id = sub(";Name.*", "", gene.id),
+       gene.id = sub(";biotype=.*", "", gene.id))
+```
+
+### Intergenic annotation
+```{r}
+# get correct intergenic coordinates
+intergenic.info <- data_frame(chr = tRNA.CDS.combo$chr,
+                              start = ifelse(tRNA.CDS.combo$tRNAFirst == TRUE,
+                                             tRNA.CDS.combo$tRNA.end+1,
+                                             tRNA.CDS.combo$gene.end+1),
+                              end = ifelse(tRNA.CDS.combo$tRNAFirst == TRUE,
+                                           tRNA.CDS.combo$gene.start-1,
+                                           tRNA.CDS.combo$tRNA.start-1),
+                              strand = rep("NA", nrow(tRNA.CDS.combo)),
+                              ids = tRNA.CDS.combo$id,
+                              gene.id = tRNA.CDS.combo$gene.id,
+                              type = rep("intergenic", nrow(tRNA.CDS.combo)),
+                              gene.strand = tRNA.CDS.combo$gene.strand,
+                              length = end-start+1,
+                              sameStrand = tRNA.CDS.combo$tRNA.strand == tRNA.CDS.combo$gene.strand,
+                              tRNAFirst = tRNA.CDS.combo$tRNAFirst,
+                              tRNA.upstream = tRNA.CDS.combo$tRNA.upstream)
+
+# We define DT as in 1600 bps, because most (95%) of detected DTs from 15 plant species are within this length
+intergenic_1600bp_info <- intergenic.info %>%
+  filter(length < 1600,
+         length > 0)
+```
+# Create Gene ID and Intergenic ID 
+```{r}
+DT_Gene_ID <- intergenic_1600bp_info$gene.id
+Intergenic_ID <- intergenic_1600bp_info$ids
+```
+### Use Gnomic Range package to count the gene expression of the dicistronic transcripts protein coding gene and intergenic region
+# I cannot count two RNA seq data SRR15931262 SRR15931264 by featureCounts, that is why I switch to genomic range
+# Make GRange for Gene
+```{r}
+GRange_Genes <- makeGRangesFromDataFrame(gene.information,
+                                        keep.extra.columns = TRUE,
+                                        ignore.strand = FALSE,
+                                        seqinfo = Seqinfo,
+                                        seqnames.field = "gene.chr",
+                                        start.field = "gene.start",
+                                        end.field = "gene.end",
+                                        strand.field = "gene.strand",
+                                        starts.in.df.are.0based = FALSE)
+```
+# Make GRange for Intergenic
+```{r}
+# intergenic
+GRange_intergenic <- intergenic_1600bp_info %>%
+  dplyr::select(chr, start, end, ids, type) %>%
+  set_colnames(c("chr", "intergenic.start", "intergenic.end", "ids", "type")) %>%
+  makeGRangesFromDataFrame(keep.extra.columns = TRUE,
+                           ignore.strand = TRUE,
+                           seqinfo = Seqinfo,
+                           seqnames.field = "chr",
+                           start.field = "intergenic.start",
+                           end.field = "intergenic.end",
+                           strand.field = NULL,
+                           starts.in.df.are.0based = FALSE) 
+```
+
+#Set sequence information and genome boundary for GRange
+```{r}
+Seqinfo <- read_delim("C:/AAAStudy/PhD/1st_Chapter_DT/Phylogenetic/Arabidopsis/Essential_files/ATgenome.txt", 
+                      delim = "\t", col_names = FALSE) %>%
+  set_names(c("seqnames", "seqlengths"))
+
+Seqinfo <- with(Seqinfo,
+                Seqinfo(seqnames = seqnames,
+                        seqlengths = seqlengths,
+                        isCircular = rep(FALSE, length(seqnames)),
+                        genome = "genomeBuild")) %>%
+  sortSeqlevels()
+```
+
+## Specific bam files
+```{r}
+# specify aligned RNA seq Samples
+bam.dir <- "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/All_Bam/" # Directory for bamfiles pay attention this is the directory not the bam files themselves
+bamfiles <- list.files(bam.dir, pattern=".bam$", full.names = TRUE)
+
+#SampleName <- paste0("Sample_",str_extract(basename(bamfiles),"^[0-9]+")) 
+SampleName <- basename(bamfiles)
+# differdent str_extract pattern will be applied according to your bam names
+
+SampleName_df <- as.data.frame(SampleName)
+write.table(SampleName_df, file = "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/BamFilesPaper1.txt", sep = "\t", row.names = FALSE, quote = FALSE)
+```
+
+########------ Count-----#########
+## Count reads for each Gene GRange from your RNA seq bam files 
+```{r}
+counts <- lapply (bamfiles,function(bamfile){
+  baifile <- paste0(bamfile,".bai")
+  bam.input <- readGAlignments(bamfile,
+                               index = baifile,
+                               use.names = TRUE,
+                               param = ScanBamParam(which = GRange_Genes))
+  
+  countOverlaps(GRange_Genes, bam.input,
+                maxgap=-1L, minoverlap=1L,  ###Fei:this can be set, Charlotte set this as 1 bp overlap (minoverlap=1L).
+                type=c("any"),
+                select=c("all"),
+                ignore.strand=TRUE)
+})
+
+names(counts) <- SampleName
+counts <- do.call(cbind,counts)
+gene.counts <- cbind(gene.information,counts)
+```
+
+## Count reads for each Intergenic GRange from your RNA seq bam files 
+```{r}
+counts <- lapply (bamfiles,function(bamfile){
+  baifile <- paste0(bamfile,".bai")
+  bam.input <- readGAlignments(bamfile,
+                               index = baifile,
+                               use.names = TRUE,
+                               param = ScanBamParam(which = GRange_intergenic))
+  
+  countOverlaps(GRange_intergenic, bam.input,
+                maxgap=-1L, minoverlap=1L,  ###Fei:this can be set, Charlotte set this as 1 bp overlap (minoverlap=1L).
+                type=c("any"),
+                select=c("all"),
+                ignore.strand=TRUE)
+})
+
+names(counts) <- SampleName
+counts <- do.call(cbind,counts)
+Intergenic.counts <- cbind(intergenic_1600bp_info,counts)
+```
+# Output the two count files
+```{r}
+# Write the data to a SAF file with tab delimiter 
+write.table(gene.counts,
+            file = "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Datasets2025/All_Gene_Count.txt",
+            quote = FALSE, sep = "\t", row.names = FALSE)
+
+# Write the data to a SAF file with tab delimiter 
+write.table(Intergenic.counts,
+            file = "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Datasets2025/All_Intergenic_Count.txt",
+            quote = FALSE, sep = "\t", row.names = FALSE)
+```
+
+#####---------- Use the command underneath when load read counts from folder --------------#######
+# Load the count files from GRange command above
+```{r}
+# Load Gene counts for Study
+gene.counts <- read_delim("F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Datasets2025/Counts/All_Gene_Count.txt", 
+                                      delim = "\t", 
+                                      col_names = TRUE) %>%
+  rename(ID = gene.id) %>%
+  dplyr::select(ID, ends_with("_sorted.bam"))
+
+# Load Gene counts for Light PRJNA942274
+gene.counts.LightPRJNA942274 <- read_delim("F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Datasets2025/PRJNA942274/PRJNA942274_Gene_Count.txt", 
+                                      delim = "\t", 
+                                      col_names = TRUE) %>%
+  rename(ID = gene.id) %>%
+  dplyr::select(ID, ends_with("_sorted.bam"))
+
+
+# Load counts for intergenic without TLS in UTR region 
+Intergenic.counts <- read_delim("F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Datasets2025/Counts/All_Intergenic_Count.txt", 
+                                      delim = "\t", 
+                                      col_names = TRUE) %>%
+  rename(ID = ids) %>%
+  dplyr::select(ID, ends_with("_sorted.bam"))
+
+
+# Load counts for intergenic without TLS in UTR region for Light PRJNA942274
+Intergenic.counts.LightPRJNA942274 <- read_delim("F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Datasets2025/PRJNA942274/PRJNA942274_Intergenic_Count.txt", 
+                                      delim = "\t", 
+                                      col_names = TRUE) %>%
+  rename(ID = ids) %>%
+  dplyr::select(ID, ends_with("_sorted.bam"))
+
+# Merge two gene count dfs and two intergenic count dfs
+# Merge gene counts from both datasets by ID
+gene.counts.merged <- full_join(
+  gene.counts,
+  gene.counts.LightPRJNA942274,
+  by = "ID"
+)
+
+# Merge intergenic counts from both datasets by ID
+intergenic.counts.merged <- full_join(
+  Intergenic.counts,
+  Intergenic.counts.LightPRJNA942274,
+  by = "ID"
+)
+```
+
+#####--------- Loading counts file for all datasets end here --------------#######
+### Now do differential expression for Intergenic region with tRNA out of UTR
+# Combine total RNA counts and Intergenic counts into one dataframe
+```{r}
+### Intergenic not including TLS in UTR
+# Combine all gene and intergenic counts
+Gene_Intergenic_counts <- bind_rows(
+  gene.counts.merged,
+  intergenic.counts.merged
+) %>% distinct()
+
+
+# Create count matrix
+Arabidopsis_Count_matrix_All_Samples <- Gene_Intergenic_counts %>% 
+  column_to_rownames("ID")
+
+```
+# Separate counts according to datasets, for each dataset, put the control group first
+```{r}
+# Cold PRJNA494179
+PRJNA494179_All_counts <- Arabidopsis_Count_matrix_All_Samples %>%
+ dplyr::select("SRR7947064_sorted.bam", "SRR7947065_sorted.bam", "SRR7947066_sorted.bam", "SRR7947067_sorted.bam", "SRR7947068_sorted.bam", "SRR7947069_sorted.bam")
+# Cold PRJNA961167
+PRJNA961167_All_counts <- Arabidopsis_Count_matrix_All_Samples %>%
+ dplyr::select("SRR24289001_sorted.bam", "SRR24289002_sorted.bam", "SRR24289003_sorted.bam", "SRR24288998_sorted.bam", "SRR24288999_sorted.bam", "SRR24289000_sorted.bam")
+
+# Heat PRJDB9856
+PRJDB9856_All_counts <- Arabidopsis_Count_matrix_All_Samples %>%
+ dplyr::select("DRR228428_sorted.bam", "DRR228429_sorted.bam", "DRR228430_sorted.bam", "DRR228437_sorted.bam", "DRR228438_sorted.bam", "DRR228439_sorted.bam")
+# Heat PRJNA989150
+PRJNA989150_All_counts <- Arabidopsis_Count_matrix_All_Samples %>%
+ dplyr::select("SRR25073470_sorted.bam", "SRR25073471_sorted.bam", "SRR25073472_sorted.bam", "SRR25073464_sorted.bam", "SRR25073465_sorted.bam", "SRR25073466_sorted.bam")
+
+# Drought PRJNA861282 proliferating leaf
+PRJNA861282_All_counts <- Arabidopsis_Count_matrix_All_Samples %>%
+ dplyr::select("SRR20440100_sorted.bam", "SRR20440101_sorted.bam", "SRR20440102_sorted.bam", "SRR20440094_sorted.bam", "SRR20440095_sorted.bam", "SRR20440096_sorted.bam")
+# Drought PRJNA764209 shoot
+PRJNA764209_All_counts <- Arabidopsis_Count_matrix_All_Samples %>%
+ dplyr::select("SRR15931261_sorted.bam", "SRR15931263_sorted.bam", "SRR15931265_sorted.bam", "SRR15931250_sorted.bam", "SRR15931252_sorted.bam", "SRR15931254_sorted.bam")
+
+# Salt PRJNA1084740 Shoots
+PRJNA1084740_All_counts <- Arabidopsis_Count_matrix_All_Samples %>%
+ dplyr::select("SRR28239391_sorted.bam", "SRR28239392_sorted.bam", "SRR28239393_sorted.bam", "SRR28239385_sorted.bam", "SRR28239386_sorted.bam", "SRR28239387_sorted.bam")
+# Salt PRJNA822702
+PRJNA822702_All_counts <- Arabidopsis_Count_matrix_All_Samples %>%
+ dplyr::select("SRR18595295_sorted.bam", "SRR18595294_sorted.bam", "SRR18595291_sorted.bam", "SRR18595287_sorted.bam", "SRR18595286_sorted.bam", "SRR18595285_sorted.bam") 
+
+# Pseudomonas PRJNA559134 shoot
+PRJNA559134_All_counts <- Arabidopsis_Count_matrix_All_Samples %>%
+ dplyr::select("SRR9937144_sorted.bam", "SRR9937148_sorted.bam", "SRR9937149_sorted.bam", "SRR9937142_sorted.bam", "SRR9937147_sorted.bam", "SRR9937150_sorted.bam") 
+# Pseudomonas PRJNA1040277
+PRJNA1040277_All_counts <- Arabidopsis_Count_matrix_All_Samples %>%
+ dplyr::select("SRR27051153_sorted.bam", "SRR27051154_sorted.bam", "SRR27051165_sorted.bam", "SRR27051176_sorted.bam", "SRR27051177_sorted.bam", "SRR27051148_sorted.bam", "SRR27051149_sorted.bam", "SRR27051150_sorted.bam", "SRR27051151_sorted.bam", "SRR27051152_sorted.bam")
+
+# Light PRJNA935048
+PRJNA935048_All_counts <- Arabidopsis_Count_matrix_All_Samples %>%
+ dplyr::select("SRR23930577_sorted.bam", "SRR23930578_sorted.bam", "SRR23930579_sorted.bam", "SRR23930574_sorted.bam", "SRR23930575_sorted.bam", "SRR23930583_sorted.bam")
+# Light PRJNA935048
+PRJNA942274_All_counts <- Arabidopsis_Count_matrix_All_Samples %>%
+ dplyr::select("SRR23747591_sorted.bam", "SRR23747592_sorted.bam", "SRR23747593_sorted.bam", "SRR23747603_sorted.bam", "SRR23747604_sorted.bam", "SRR23747605_sorted.bam")
+```
+# Make Sample information Matrix
+```{r}
+# Cold
+PRJNA494179_sample_info <- data.frame(
+    row.names = colnames(PRJNA494179_All_counts),
+    condition = c("Control", "Control", "Control", "Treatment", "Treatment", "Treatment"))
+PRJNA961167_sample_info <- data.frame(
+    row.names = colnames(PRJNA961167_All_counts),
+    condition = c("Control", "Control", "Control", "Treatment", "Treatment", "Treatment"))
+# Heat
+PRJDB9856_sample_info <- data.frame(
+    row.names = colnames(PRJDB9856_All_counts),
+    condition = c("Control", "Control", "Control", "Treatment", "Treatment", "Treatment"))
+PRJNA989150_sample_info <- data.frame(
+    row.names = colnames(PRJNA989150_All_counts),
+    condition = c("Control", "Control", "Control", "Treatment", "Treatment", "Treatment"))
+# Drought
+PRJNA861282_sample_info <- data.frame(
+    row.names = colnames(PRJNA861282_All_counts),
+    condition = c("Control", "Control", "Control", "Treatment", "Treatment", "Treatment"))
+PRJNA764209_sample_info <- data.frame(
+    row.names = colnames(PRJNA764209_All_counts),
+    condition = c("Control", "Control", "Control", "Treatment", "Treatment", "Treatment"))
+# Salt
+PRJNA1084740_sample_info <- data.frame(
+    row.names = colnames(PRJNA1084740_All_counts),
+    condition = c("Control", "Control", "Control", "Treatment", "Treatment", "Treatment"))
+PRJNA822702_sample_info <- data.frame(
+    row.names = colnames(PRJNA822702_All_counts),
+    condition = c("Control", "Control", "Control", "Treatment", "Treatment", "Treatment"))
+# Pseudomonas
+PRJNA559134_sample_info <- data.frame(
+    row.names = colnames(PRJNA559134_All_counts),
+    condition = c("Control", "Control", "Control", "Treatment", "Treatment", "Treatment"))
+PRJNA1040277_sample_info <- data.frame(
+    row.names = colnames(PRJNA1040277_All_counts),
+    condition = c("Control", "Control", "Control", "Control", "Control", "Treatment", "Treatment", "Treatment", "Treatment", "Treatment"))
+# Light
+PRJNA935048_sample_info <- data.frame(
+    row.names = colnames(PRJNA935048_All_counts),
+    condition = c("Control", "Control", "Control", "Treatment", "Treatment", "Treatment"))
+PRJNA942274_sample_info <- data.frame(
+    row.names = colnames(PRJNA935048_All_counts),
+    condition = c("Control", "Control", "Control", "Treatment", "Treatment", "Treatment"))
+```
+
+########============ Run DeSeq2 for each datasets with TLS & tRNA ===============#######
+## Cold
+# PRJNA494179
+```{r}
+#Create DESeq2 dataset
+dds <- DESeqDataSetFromMatrix(countData = PRJNA494179_All_counts, colData = PRJNA494179_sample_info, design = ~ condition)
+#Set the Factor level
+dds$condition <- relevel(dds$condition, ref = "Control")
+dds <- dds[rowSums(counts(dds)) >= 10,] # 10 is standard value for filter low counts
+#Run DESeq
+dds <- DESeq(dds)
+
+#Shrinkage the result for low count genes, have to do when your replicates and counts are low
+resLFC <- lfcShrink(dds, coef="condition_Treatment_vs_Control", type="apeglm")
+sum <- summary(resLFC)
+#Visualize result
+plotMA(resLFC)
+```
+# Generate normalized counts for heatmap
+```{r}
+PRJNA494179_normalized_counts <- counts(dds, normalized = TRUE)
+```
+# Filter the DT intergenic
+```{r}
+Apeglm_Shrinkage <- resLFC %>% 
+  na.omit()
+AllDT_Intergenic_DESeq_result <- Apeglm_Shrinkage[rownames(Apeglm_Shrinkage) %in% Intergenic_ID, ]
+summary(AllDT_Intergenic_DESeq_result)
+```
+# Make MA Plot
+```{r}
+# Define the output path for the PDF
+output_path <- "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/Plots/PRJNA494179_intergenic_MA_plot.pdf"
+# Open a PDF device with specified size (8x6 inches) suitable for print at 300 dpi
+pdf(file = output_path, width = 8, height = 6)  # Adjust width and height in inches
+# Find min and max LFC to dynamically adjust plot limits
+min_lfc <- min(AllDT_Intergenic_DESeq_result$log2FoldChange, na.rm = TRUE)
+max_lfc <- max(AllDT_Intergenic_DESeq_result$log2FoldChange, na.rm = TRUE)
+# Plot MA with extended y-axis limits
+plotMA(
+  AllDT_Intergenic_DESeq_result, 
+  ylim = c(min(-3, min_lfc - 1), max(3, max_lfc + 1)),  # Extend y-limits to fit outliers
+  main = "MA plot with labeled genes"
+)
+# Identify genes with LFC > 2 or < -2
+high_lfc_genes <- AllDT_Intergenic_DESeq_result[AllDT_Intergenic_DESeq_result$log2FoldChange > 2, ]
+low_lfc_genes <- AllDT_Intergenic_DESeq_result[AllDT_Intergenic_DESeq_result$log2FoldChange < -2, ]
+# Add labels for high LFC genes
+# Check if there are high LFC genes
+if (nrow(high_lfc_genes) > 0) {
+  text(
+    x = high_lfc_genes$baseMean, 
+    y = high_lfc_genes$log2FoldChange, 
+    labels = rownames(high_lfc_genes), 
+    pos = 3, cex = 1.2, col = "blue"
+  )
+} else {
+  cat("No high LFC genes (log2FC > 2) found.\n")
+}
+
+# Check if there are low LFC genes
+if (nrow(low_lfc_genes) > 0) {
+  text(
+    x = low_lfc_genes$baseMean, 
+    y = low_lfc_genes$log2FoldChange, 
+    labels = rownames(low_lfc_genes), 
+    pos = 3, cex = 1.2, col = "red"
+  )
+} else {
+  cat("No low LFC genes (log2FC < -2) found.\n")
+}
+dev.off()
+```
+# Filter the DT Genes
+```{r}
+Apeglm_Shrinkage <- resLFC %>% 
+  na.omit()
+AllDT_gene_DESeq_result <- Apeglm_Shrinkage[rownames(Apeglm_Shrinkage) %in% DT_Gene_ID, ]
+summary(AllDT_gene_DESeq_result)
+```
+## Make MA Plot
+```{r}
+# Define the output path for the PDF
+output_path <- "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/Plots/PRJNA494179_Genes_MA_plot.pdf"
+# Open a PDF device with specified size (8x6 inches) suitable for print at 300 dpi
+pdf(file = output_path, width = 8, height = 6)  # Adjust width and height in inches
+# Find min and max LFC to dynamically adjust plot limits
+min_lfc <- min(AllDT_gene_DESeq_result$log2FoldChange, na.rm = TRUE)
+max_lfc <- max(AllDT_gene_DESeq_result$log2FoldChange, na.rm = TRUE)
+# Plot MA with extended y-axis limits
+plotMA(
+  AllDT_gene_DESeq_result, 
+  ylim = c(min(-3, min_lfc - 1), max(3, max_lfc + 1)),  # Extend y-limits to fit outliers
+  main = "MA plot with labeled genes"
+)
+# Identify genes with LFC > 2 or < -2
+high_lfc_genes <- AllDT_gene_DESeq_result[AllDT_gene_DESeq_result$log2FoldChange > 2, ]
+low_lfc_genes <- AllDT_gene_DESeq_result[AllDT_gene_DESeq_result$log2FoldChange < -2, ]
+# Add labels for high LFC genes
+# Check if there are high LFC genes
+if (nrow(high_lfc_genes) > 0) {
+  text(
+    x = high_lfc_genes$baseMean, 
+    y = high_lfc_genes$log2FoldChange, 
+    labels = rownames(high_lfc_genes), 
+    pos = 3, cex = 1.2, col = "blue"
+  )
+} else {
+  cat("No high LFC genes (log2FC > 2) found.\n")
+}
+
+# Check if there are low LFC genes
+if (nrow(low_lfc_genes) > 0) {
+  text(
+    x = low_lfc_genes$baseMean, 
+    y = low_lfc_genes$log2FoldChange, 
+    labels = rownames(low_lfc_genes), 
+    pos = 3, cex = 1.2, col = "red"
+  )
+} else {
+  cat("No low LFC genes (log2FC < -2) found.\n")
+}
+dev.off()
+```
+# Output result
+```{r}
+# DT genes
+#Filter out 0 count genes
+AllDT_gene_DESeq_result <- AllDT_gene_DESeq_result %>% as.data.frame() %>%
+  na.omit() 
+PRJNA494179_AllDT_gene_DESeq_result <- AllDT_gene_DESeq_result
+# Save the results to a tab delim file
+write.table(PRJNA494179_AllDT_gene_DESeq_result,
+            file = "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/PRJNA494179_DT_Gene_DE.txt",
+            quote = FALSE, sep = "\t", row.names = TRUE)
+#Filter significant result
+PRJNA494179_AllDT_gene_results_sig <- AllDT_gene_DESeq_result %>%
+filter(padj < 0.05)
+# Save the results to a tab delim file
+write.table(PRJNA494179_AllDT_gene_results_sig,
+            file = "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/PRJNA494179_sig_DT_Gene_DE.txt",
+            quote = FALSE, sep = "\t", row.names = TRUE)
+
+# DT Intergenic
+#Filter out 0 count genes
+AllDT_Intergenic_DESeq_result <- AllDT_Intergenic_DESeq_result %>% as.data.frame() %>%
+  na.omit() 
+PRJNA494179_AllDT_Intergenic_DESeq_result <- AllDT_Intergenic_DESeq_result
+# Save the results to a tab delim file
+write.table(PRJNA494179_AllDT_Intergenic_DESeq_result,
+            file = "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/PRJNA494179_Intergenic_DE.txt",
+            quote = FALSE, sep = "\t", row.names = TRUE)
+
+#Filter significant result
+PRJNA494179_AllDT_Intergenic_results_sig <- PRJNA494179_AllDT_Intergenic_DESeq_result %>%
+filter(padj < 0.05)
+# Save the results to a tab delim file
+write.table(PRJNA494179_AllDT_Intergenic_results_sig,
+            file = "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/PRJNA494179_sig_Intergenic_DE.txt",
+            quote = FALSE, sep = "\t", row.names = TRUE)
+```
+
+# PRJNA961167
+```{r}
+#Create DESeq2 dataset
+dds <- DESeqDataSetFromMatrix(countData = PRJNA961167_All_counts, colData = PRJNA961167_sample_info, design = ~ condition)
+#Set the Factor level
+dds$condition <- relevel(dds$condition, ref = "Control")
+dds <- dds[rowSums(counts(dds)) >= 10,] # 10 is standard value for filter low counts
+#Run DESeq
+dds <- DESeq(dds)
+
+#Shrinkage the result for low count genes, have to do when your replicates and counts are low
+resLFC <- lfcShrink(dds, coef="condition_Treatment_vs_Control", type="apeglm")
+sum <- summary(resLFC)
+#Visualize result
+plotMA(resLFC)
+```
+# Generate normalized counts for heatmap
+```{r}
+PRJNA961167_normalized_counts <- counts(dds, normalized = TRUE)
+```
+# Filter the DT intergenic 
+```{r}
+Apeglm_Shrinkage <- resLFC %>% 
+  na.omit()
+AllDT_Intergenic_DESeq_result <- Apeglm_Shrinkage[rownames(Apeglm_Shrinkage) %in% Intergenic_ID, ]
+summary(AllDT_Intergenic_DESeq_result)
+```
+## Make MA Plot
+```{r}
+# Define the output path for the PDF
+output_path <- "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/Plots/PRJNA961167_intergenic_MA_plot.pdf"
+# Open a PDF device with specified size (8x6 inches) suitable for print at 300 dpi
+pdf(file = output_path, width = 8, height = 6)  # Adjust width and height in inches
+# Find min and max LFC to dynamically adjust plot limits
+min_lfc <- min(AllDT_Intergenic_DESeq_result$log2FoldChange, na.rm = TRUE)
+max_lfc <- max(AllDT_Intergenic_DESeq_result$log2FoldChange, na.rm = TRUE)
+# Plot MA with extended y-axis limits
+plotMA(
+  AllDT_Intergenic_DESeq_result, 
+  ylim = c(min(-3, min_lfc - 1), max(3, max_lfc + 1)),  # Extend y-limits to fit outliers
+  main = "MA plot with labeled genes"
+)
+# Identify genes with LFC > 2 or < -2
+high_lfc_genes <- AllDT_Intergenic_DESeq_result[AllDT_Intergenic_DESeq_result$log2FoldChange > 2, ]
+low_lfc_genes <- AllDT_Intergenic_DESeq_result[AllDT_Intergenic_DESeq_result$log2FoldChange < -2, ]
+# Add labels for high LFC genes
+# Check if there are high LFC genes
+if (nrow(high_lfc_genes) > 0) {
+  text(
+    x = high_lfc_genes$baseMean, 
+    y = high_lfc_genes$log2FoldChange, 
+    labels = rownames(high_lfc_genes), 
+    pos = 3, cex = 1.2, col = "blue"
+  )
+} else {
+  cat("No high LFC genes (log2FC > 2) found.\n")
+}
+
+# Check if there are low LFC genes
+if (nrow(low_lfc_genes) > 0) {
+  text(
+    x = low_lfc_genes$baseMean, 
+    y = low_lfc_genes$log2FoldChange, 
+    labels = rownames(low_lfc_genes), 
+    pos = 3, cex = 1.2, col = "red"
+  )
+} else {
+  cat("No low LFC genes (log2FC < -2) found.\n")
+}
+dev.off()
+```
+# Filter the DT Genes
+```{r}
+Apeglm_Shrinkage <- resLFC %>% 
+  na.omit()
+AllDT_gene_DESeq_result <- Apeglm_Shrinkage[rownames(Apeglm_Shrinkage) %in% DT_Gene_ID, ]
+summary(AllDT_gene_DESeq_result)
+```
+## Make MA Plot
+```{r}
+# Define the output path for the PDF
+output_path <- "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/Plots/PRJNA961167_Genes_MA_plot.pdf"
+# Open a PDF device with specified size (8x6 inches) suitable for print at 300 dpi
+pdf(file = output_path, width = 8, height = 6)  # Adjust width and height in inches
+# Find min and max LFC to dynamically adjust plot limits
+min_lfc <- min(AllDT_gene_DESeq_result$log2FoldChange, na.rm = TRUE)
+max_lfc <- max(AllDT_gene_DESeq_result$log2FoldChange, na.rm = TRUE)
+# Plot MA with extended y-axis limits
+plotMA(
+  AllDT_gene_DESeq_result, 
+  ylim = c(min(-3, min_lfc - 1), max(3, max_lfc + 1)),  # Extend y-limits to fit outliers
+  main = "MA plot with labeled genes"
+)
+# Identify genes with LFC > 2 or < -2
+high_lfc_genes <- AllDT_gene_DESeq_result[AllDT_gene_DESeq_result$log2FoldChange > 2, ]
+low_lfc_genes <- AllDT_gene_DESeq_result[AllDT_gene_DESeq_result$log2FoldChange < -2, ]
+# Add labels for high LFC genes
+# Check if there are high LFC genes
+if (nrow(high_lfc_genes) > 0) {
+  text(
+    x = high_lfc_genes$baseMean, 
+    y = high_lfc_genes$log2FoldChange, 
+    labels = rownames(high_lfc_genes), 
+    pos = 3, cex = 1.2, col = "blue"
+  )
+} else {
+  cat("No high LFC genes (log2FC > 2) found.\n")
+}
+
+# Check if there are low LFC genes
+if (nrow(low_lfc_genes) > 0) {
+  text(
+    x = low_lfc_genes$baseMean, 
+    y = low_lfc_genes$log2FoldChange, 
+    labels = rownames(low_lfc_genes), 
+    pos = 3, cex = 1.2, col = "red"
+  )
+} else {
+  cat("No low LFC genes (log2FC < -2) found.\n")
+}
+dev.off()
+```
+# Output result
+```{r}
+# DT genes
+#Filter out 0 count genes
+AllDT_gene_DESeq_result <- AllDT_gene_DESeq_result %>% as.data.frame() %>%
+  na.omit() 
+PRJNA961167_AllDT_gene_DESeq_result <- AllDT_gene_DESeq_result
+# Save the results to a tab delim file
+write.table(PRJNA961167_AllDT_gene_DESeq_result,
+            file = "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/PRJNA961167_DT_Gene_DE.txt",
+            quote = FALSE, sep = "\t", row.names = TRUE)
+#Filter significant result
+PRJNA961167_AllDT_gene_results_sig <- AllDT_gene_DESeq_result %>%
+filter(padj < 0.05)
+# Save the results to a tab delim file
+write.table(PRJNA961167_AllDT_gene_results_sig,
+            file = "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/PRJNA961167_sig_DT_Gene_DE.txt",
+            quote = FALSE, sep = "\t", row.names = TRUE)
+
+# DT Intergenic
+#Filter out 0 count genes
+AllDT_Intergenic_DESeq_result <- AllDT_Intergenic_DESeq_result %>% as.data.frame() %>%
+  na.omit() 
+PRJNA961167_AllDT_Intergenic_DESeq_result <- AllDT_Intergenic_DESeq_result
+# Save the results to a tab delim file
+write.table(PRJNA961167_AllDT_Intergenic_DESeq_result,
+            file = "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/PRJNA961167_Intergenic_DE.txt",
+            quote = FALSE, sep = "\t", row.names = TRUE)
+#Filter significant result
+PRJNA961167_AllDT_Intergenic_results_sig <- AllDT_Intergenic_DESeq_result %>%
+filter(padj < 0.05)
+# Save the results to a tab delim file
+write.table(PRJNA961167_AllDT_Intergenic_results_sig,
+            file = "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/PRJNA961167_sig_Intergenic_DE.txt",
+            quote = FALSE, sep = "\t", row.names = TRUE)
+```
+
+# Result for cold treatment
+```{r}
+# Result 
+# DT genes
+PRJNA494179_AllDT_gene_DESeq_result
+PRJNA961167_AllDT_gene_DESeq_result
+# DT Intergenic
+PRJNA961167_AllDT_Intergenic_DESeq_result
+PRJNA494179_AllDT_Intergenic_DESeq_result
+```
+
+# PRJDB9856
+```{r}
+#Create DESeq2 dataset
+dds <- DESeqDataSetFromMatrix(countData = PRJDB9856_All_counts, colData = PRJDB9856_sample_info, design = ~ condition)
+#Set the Factor level
+dds$condition <- relevel(dds$condition, ref = "Control")
+dds <- dds[rowSums(counts(dds)) >= 10,] # 10 is standard value for filter low counts
+#Run DESeq
+dds <- DESeq(dds)
+
+#Shrinkage the result for low count genes, have to do when your replicates and counts are low
+resLFC <- lfcShrink(dds, coef="condition_Treatment_vs_Control", type="apeglm")
+sum <- summary(resLFC)
+#Visualize result
+plotMA(resLFC)
+```
+# Generate normalized counts for heatmap
+```{r}
+PRJDB9856_normalized_counts <- counts(dds, normalized = TRUE)
+```
+# Filter the DT intergenic 
+```{r}
+Apeglm_Shrinkage <- resLFC %>% 
+  na.omit()
+AllDT_Intergenic_DESeq_result <- Apeglm_Shrinkage[rownames(Apeglm_Shrinkage) %in% Intergenic_ID, ]
+summary(AllDT_Intergenic_DESeq_result)
+```
+## Make MA Plot
+```{r}
+# Define the output path for the PDF
+output_path <- "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/Plots/PRJDB9856_intergenic_MA_plot.pdf"
+# Open a PDF device with specified size (8x6 inches) suitable for print at 300 dpi
+pdf(file = output_path, width = 8, height = 6)  # Adjust width and height in inches
+# Find min and max LFC to dynamically adjust plot limits
+min_lfc <- min(AllDT_Intergenic_DESeq_result$log2FoldChange, na.rm = TRUE)
+max_lfc <- max(AllDT_Intergenic_DESeq_result$log2FoldChange, na.rm = TRUE)
+# Plot MA with extended y-axis limits
+plotMA(
+  AllDT_Intergenic_DESeq_result, 
+  ylim = c(min(-3, min_lfc - 1), max(3, max_lfc + 1)),  # Extend y-limits to fit outliers
+  main = "MA plot with labeled genes"
+)
+# Identify genes with LFC > 2 or < -2
+high_lfc_genes <- AllDT_Intergenic_DESeq_result[AllDT_Intergenic_DESeq_result$log2FoldChange > 2, ]
+low_lfc_genes <- AllDT_Intergenic_DESeq_result[AllDT_Intergenic_DESeq_result$log2FoldChange < -2, ]
+# Add labels for high LFC genes
+# Check if there are high LFC genes
+if (nrow(high_lfc_genes) > 0) {
+  text(
+    x = high_lfc_genes$baseMean, 
+    y = high_lfc_genes$log2FoldChange, 
+    labels = rownames(high_lfc_genes), 
+    pos = 3, cex = 1.2, col = "blue"
+  )
+} else {
+  cat("No high LFC genes (log2FC > 2) found.\n")
+}
+
+# Check if there are low LFC genes
+if (nrow(low_lfc_genes) > 0) {
+  text(
+    x = low_lfc_genes$baseMean, 
+    y = low_lfc_genes$log2FoldChange, 
+    labels = rownames(low_lfc_genes), 
+    pos = 3, cex = 1.2, col = "red"
+  )
+} else {
+  cat("No low LFC genes (log2FC < -2) found.\n")
+}
+dev.off()
+```
+# Filter the DT Genes
+```{r}
+Apeglm_Shrinkage <- resLFC %>% 
+  na.omit()
+AllDT_gene_DESeq_result <- Apeglm_Shrinkage[rownames(Apeglm_Shrinkage) %in% DT_Gene_ID, ]
+summary(AllDT_gene_DESeq_result)
+```
+## Make MA Plot
+```{r}
+# Define the output path for the PDF
+output_path <- "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/Plots/PRJDB9856_Genes_MA_plot.pdf"
+# Open a PDF device with specified size (8x6 inches) suitable for print at 300 dpi
+pdf(file = output_path, width = 8, height = 6)  # Adjust width and height in inches
+# Find min and max LFC to dynamically adjust plot limits
+min_lfc <- min(AllDT_gene_DESeq_result$log2FoldChange, na.rm = TRUE)
+max_lfc <- max(AllDT_gene_DESeq_result$log2FoldChange, na.rm = TRUE)
+# Plot MA with extended y-axis limits
+plotMA(
+  AllDT_gene_DESeq_result, 
+  ylim = c(min(-3, min_lfc - 1), max(3, max_lfc + 1)),  # Extend y-limits to fit outliers
+  main = "MA plot with labeled genes"
+)
+# Identify genes with LFC > 2 or < -2
+high_lfc_genes <- AllDT_gene_DESeq_result[AllDT_gene_DESeq_result$log2FoldChange > 2, ]
+low_lfc_genes <- AllDT_gene_DESeq_result[AllDT_gene_DESeq_result$log2FoldChange < -2, ]
+# Add labels for high LFC genes
+# Check if there are high LFC genes
+if (nrow(high_lfc_genes) > 0) {
+  text(
+    x = high_lfc_genes$baseMean, 
+    y = high_lfc_genes$log2FoldChange, 
+    labels = rownames(high_lfc_genes), 
+    pos = 3, cex = 1.2, col = "blue"
+  )
+} else {
+  cat("No high LFC genes (log2FC > 2) found.\n")
+}
+
+# Check if there are low LFC genes
+if (nrow(low_lfc_genes) > 0) {
+  text(
+    x = low_lfc_genes$baseMean, 
+    y = low_lfc_genes$log2FoldChange, 
+    labels = rownames(low_lfc_genes), 
+    pos = 3, cex = 1.2, col = "red"
+  )
+} else {
+  cat("No low LFC genes (log2FC < -2) found.\n")
+}
+dev.off()
+```
+# Output result
+```{r}
+# DT genes
+#Filter out 0 count genes
+AllDT_gene_DESeq_result <- AllDT_gene_DESeq_result %>% as.data.frame() %>%
+  na.omit() 
+PRJDB9856_AllDT_gene_DESeq_result <- AllDT_gene_DESeq_result
+# Save the results to a tab delim file
+write.table(PRJDB9856_AllDT_gene_DESeq_result,
+            file = "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/PRJDB9856_DT_Gene_DE.txt",
+            quote = FALSE, sep = "\t", row.names = TRUE)
+#Filter significant result
+PRJDB9856_AllDT_gene_results_sig <- PRJDB9856_AllDT_gene_DESeq_result %>%
+filter(padj < 0.05)
+# Save the results to a tab delim file
+write.table(PRJDB9856_AllDT_gene_results_sig,
+            file = "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/PRJDB9856_sig_DT_Gene_DE.txt",
+            quote = FALSE, sep = "\t", row.names = TRUE)
+
+# DT Intergenic
+#Filter out 0 count genes
+AllDT_Intergenic_DESeq_result <- AllDT_Intergenic_DESeq_result %>% as.data.frame() %>%
+  na.omit() 
+PRJDB9856_AllDT_Intergenic_DESeq_result <- AllDT_Intergenic_DESeq_result
+# Save the results to a tab delim file
+write.table(PRJDB9856_AllDT_Intergenic_DESeq_result,
+            file = "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/PRJDB9856_Intergenic_DE.txt",
+            quote = FALSE, sep = "\t", row.names = TRUE)
+#Filter significant result
+PRJDB9856_AllDT_Intergenic_results_sig <- PRJDB9856_AllDT_Intergenic_DESeq_result %>%
+filter(padj < 0.05)
+# Save the results to a tab delim file
+write.table(PRJDB9856_AllDT_Intergenic_results_sig,
+            file = "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/PRJDB9856_sig_Intergenic_DE.txt",
+            quote = FALSE, sep = "\t", row.names = TRUE)
+```
+
+## Drought
+# PRJNA861282
+```{r}
+#Create DESeq2 dataset
+dds <- DESeqDataSetFromMatrix(countData = PRJNA861282_All_counts, colData = PRJNA861282_sample_info, design = ~ condition)
+#Set the Factor level
+dds$condition <- relevel(dds$condition, ref = "Control")
+dds <- dds[rowSums(counts(dds)) >= 10,] # 10 is standard value for filter low counts
+#Run DESeq
+dds <- DESeq(dds)
+
+#Shrinkage the result for low count genes, have to do when your replicates and counts are low
+resLFC <- lfcShrink(dds, coef="condition_Treatment_vs_Control", type="apeglm")
+sum <- summary(resLFC)
+#Visualize result
+plotMA(resLFC)
+```
+# Generate normalized counts for heatmap
+```{r}
+PRJNA861282_normalized_counts <- counts(dds, normalized = TRUE)
+```
+# Filter the DT intergenic
+```{r}
+Apeglm_Shrinkage <- resLFC %>% 
+  na.omit()
+AllDT_Intergenic_DESeq_result <- Apeglm_Shrinkage[rownames(Apeglm_Shrinkage) %in% Intergenic_ID, ]
+summary(AllDT_Intergenic_DESeq_result)
+```
+# Make MA Plot
+```{r}
+# Define the output path for the PDF
+output_path <- "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/Plots/PRJNA861282_intergenic_MA_plot.pdf"
+# Open a PDF device with specified size (8x6 inches) suitable for print at 300 dpi
+pdf(file = output_path, width = 8, height = 6)  # Adjust width and height in inches
+# Find min and max LFC to dynamically adjust plot limits
+min_lfc <- min(AllDT_Intergenic_DESeq_result$log2FoldChange, na.rm = TRUE)
+max_lfc <- max(AllDT_Intergenic_DESeq_result$log2FoldChange, na.rm = TRUE)
+# Plot MA with extended y-axis limits
+plotMA(
+  AllDT_Intergenic_DESeq_result, 
+  ylim = c(min(-3, min_lfc - 1), max(3, max_lfc + 1)),  # Extend y-limits to fit outliers
+  main = "MA plot with labeled genes"
+)
+# Identify genes with LFC > 2 or < -2
+high_lfc_genes <- AllDT_Intergenic_DESeq_result[AllDT_Intergenic_DESeq_result$log2FoldChange > 2, ]
+low_lfc_genes <- AllDT_Intergenic_DESeq_result[AllDT_Intergenic_DESeq_result$log2FoldChange < -2, ]
+# Add labels for high LFC genes
+# Check if there are high LFC genes
+if (nrow(high_lfc_genes) > 0) {
+  text(
+    x = high_lfc_genes$baseMean, 
+    y = high_lfc_genes$log2FoldChange, 
+    labels = rownames(high_lfc_genes), 
+    pos = 3, cex = 1.2, col = "blue"
+  )
+} else {
+  cat("No high LFC genes (log2FC > 2) found.\n")
+}
+
+# Check if there are low LFC genes
+if (nrow(low_lfc_genes) > 0) {
+  text(
+    x = low_lfc_genes$baseMean, 
+    y = low_lfc_genes$log2FoldChange, 
+    labels = rownames(low_lfc_genes), 
+    pos = 3, cex = 1.2, col = "red"
+  )
+} else {
+  cat("No low LFC genes (log2FC < -2) found.\n")
+}
+dev.off()
+```
+# Filter the DT Genes
+```{r}
+Apeglm_Shrinkage <- resLFC %>% 
+  na.omit()
+AllDT_gene_DESeq_result <- Apeglm_Shrinkage[rownames(Apeglm_Shrinkage) %in% DT_Gene_ID, ]
+summary(AllDT_gene_DESeq_result)
+```
+## Make MA Plot
+```{r}
+# Define the output path for the PDF
+output_path <- "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/Plots/PRJNA861282_Genes_MA_plot.pdf"
+# Open a PDF device with specified size (8x6 inches) suitable for print at 300 dpi
+pdf(file = output_path, width = 8, height = 6)  # Adjust width and height in inches
+# Find min and max LFC to dynamically adjust plot limits
+min_lfc <- min(AllDT_gene_DESeq_result$log2FoldChange, na.rm = TRUE)
+max_lfc <- max(AllDT_gene_DESeq_result$log2FoldChange, na.rm = TRUE)
+# Plot MA with extended y-axis limits
+plotMA(
+  AllDT_gene_DESeq_result, 
+  ylim = c(min(-3, min_lfc - 1), max(3, max_lfc + 1)),  # Extend y-limits to fit outliers
+  main = "MA plot with labeled genes"
+)
+# Identify genes with LFC > 2 or < -2
+high_lfc_genes <- AllDT_gene_DESeq_result[AllDT_gene_DESeq_result$log2FoldChange > 2, ]
+low_lfc_genes <- AllDT_gene_DESeq_result[AllDT_gene_DESeq_result$log2FoldChange < -2, ]
+# Add labels for high LFC genes
+# Check if there are high LFC genes
+if (nrow(high_lfc_genes) > 0) {
+  text(
+    x = high_lfc_genes$baseMean, 
+    y = high_lfc_genes$log2FoldChange, 
+    labels = rownames(high_lfc_genes), 
+    pos = 3, cex = 1.2, col = "blue"
+  )
+} else {
+  cat("No high LFC genes (log2FC > 2) found.\n")
+}
+
+# Check if there are low LFC genes
+if (nrow(low_lfc_genes) > 0) {
+  text(
+    x = low_lfc_genes$baseMean, 
+    y = low_lfc_genes$log2FoldChange, 
+    labels = rownames(low_lfc_genes), 
+    pos = 3, cex = 1.2, col = "red"
+  )
+} else {
+  cat("No low LFC genes (log2FC < -2) found.\n")
+}
+dev.off()
+```
+# Output result
+```{r}
+# DT genes
+#Filter out 0 count genes
+AllDT_gene_DESeq_result <- AllDT_gene_DESeq_result %>% as.data.frame() %>%
+  na.omit() 
+PRJNA861282_AllDT_gene_DESeq_result <- AllDT_gene_DESeq_result
+# Save the results to a tab delim file
+write.table(PRJNA861282_AllDT_gene_DESeq_result,
+            file = "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/PRJNA861282_DT_Gene_DE.txt",
+            quote = FALSE, sep = "\t", row.names = TRUE)
+#Filter significant result
+PRJNA861282_AllDT_gene_results_sig <- PRJNA861282_AllDT_gene_DESeq_result %>%
+filter(padj < 0.05)
+# Save the results to a tab delim file
+write.table(PRJNA861282_AllDT_gene_results_sig,
+            file = "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/PRJNA861282_sig_DT_Gene_DE.txt",
+            quote = FALSE, sep = "\t", row.names = TRUE)
+
+# DT Intergenic
+#Filter out 0 count genes
+AllDT_Intergenic_DESeq_result <- AllDT_Intergenic_DESeq_result %>% as.data.frame() %>%
+  na.omit() 
+PRJNA861282_AllDT_Intergenic_DESeq_result <- AllDT_Intergenic_DESeq_result
+# Save the results to a tab delim file
+write.table(PRJNA861282_AllDT_Intergenic_DESeq_result,
+            file = "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/PRJNA861282_Intergenic_DE.txt",
+            quote = FALSE, sep = "\t", row.names = TRUE)
+
+#Filter significant result
+PRJNA861282_AllDT_Intergenic_results_sig <- PRJNA861282_AllDT_Intergenic_DESeq_result %>%
+filter(padj < 0.05)
+# Save the results to a tab delim file
+write.table(PRJNA861282_AllDT_Intergenic_results_sig,
+            file = "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/PRJNA861282_sig_Intergenic_DE.txt",
+            quote = FALSE, sep = "\t", row.names = TRUE)
+```
+
+# PRJNA764209
+```{r}
+#Create DESeq2 dataset
+dds <- DESeqDataSetFromMatrix(countData = PRJNA764209_All_counts, colData = PRJNA764209_sample_info, design = ~ condition)
+#Set the Factor level
+dds$condition <- relevel(dds$condition, ref = "Control")
+dds <- dds[rowSums(counts(dds)) >= 10,] # 10 is standard value for filter low counts
+#Run DESeq
+dds <- DESeq(dds)
+
+#Shrinkage the result for low count genes, have to do when your replicates and counts are low
+resLFC <- lfcShrink(dds, coef="condition_Treatment_vs_Control", type="apeglm")
+sum <- summary(resLFC)
+#Visualize result
+plotMA(resLFC)
+```
+# Generate normalized counts for heatmap
+```{r}
+PRJNA764209_normalized_counts <- counts(dds, normalized = TRUE)
+```
+# Filter the DT intergenic 
+```{r}
+Apeglm_Shrinkage <- resLFC %>% 
+  na.omit()
+AllDT_Intergenic_DESeq_result <- Apeglm_Shrinkage[rownames(Apeglm_Shrinkage) %in% Intergenic_ID, ]
+summary(AllDT_Intergenic_DESeq_result)
+```
+## Make MA Plot
+```{r}
+# Define the output path for the PDF
+output_path <- "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/Plots/PRJNA764209_intergenic_MA_plot.pdf"
+# Open a PDF device with specified size (8x6 inches) suitable for print at 300 dpi
+pdf(file = output_path, width = 8, height = 6)  # Adjust width and height in inches
+# Find min and max LFC to dynamically adjust plot limits
+min_lfc <- min(AllDT_Intergenic_DESeq_result$log2FoldChange, na.rm = TRUE)
+max_lfc <- max(AllDT_Intergenic_DESeq_result$log2FoldChange, na.rm = TRUE)
+# Plot MA with extended y-axis limits
+plotMA(
+  AllDT_Intergenic_DESeq_result, 
+  ylim = c(min(-3, min_lfc - 1), max(3, max_lfc + 1)),  # Extend y-limits to fit outliers
+  main = "MA plot with labeled genes"
+)
+# Identify genes with LFC > 2 or < -2
+high_lfc_genes <- AllDT_Intergenic_DESeq_result[AllDT_Intergenic_DESeq_result$log2FoldChange > 2, ]
+low_lfc_genes <- AllDT_Intergenic_DESeq_result[AllDT_Intergenic_DESeq_result$log2FoldChange < -2, ]
+# Add labels for high LFC genes
+# Check if there are high LFC genes
+if (nrow(high_lfc_genes) > 0) {
+  text(
+    x = high_lfc_genes$baseMean, 
+    y = high_lfc_genes$log2FoldChange, 
+    labels = rownames(high_lfc_genes), 
+    pos = 3, cex = 1.2, col = "blue"
+  )
+} else {
+  cat("No high LFC genes (log2FC > 2) found.\n")
+}
+
+# Check if there are low LFC genes
+if (nrow(low_lfc_genes) > 0) {
+  text(
+    x = low_lfc_genes$baseMean, 
+    y = low_lfc_genes$log2FoldChange, 
+    labels = rownames(low_lfc_genes), 
+    pos = 3, cex = 1.2, col = "red"
+  )
+} else {
+  cat("No low LFC genes (log2FC < -2) found.\n")
+}
+dev.off()
+```
+# Filter the DT Genes
+```{r}
+Apeglm_Shrinkage <- resLFC %>% 
+  na.omit()
+AllDT_gene_DESeq_result <- Apeglm_Shrinkage[rownames(Apeglm_Shrinkage) %in% DT_Gene_ID, ]
+summary(AllDT_gene_DESeq_result)
+```
+## Make MA Plot
+```{r}
+# Define the output path for the PDF
+output_path <- "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/Plots/PRJNA764209_Genes_MA_plot.pdf"
+# Open a PDF device with specified size (8x6 inches) suitable for print at 300 dpi
+pdf(file = output_path, width = 8, height = 6)  # Adjust width and height in inches
+# Find min and max LFC to dynamically adjust plot limits
+min_lfc <- min(AllDT_gene_DESeq_result$log2FoldChange, na.rm = TRUE)
+max_lfc <- max(AllDT_gene_DESeq_result$log2FoldChange, na.rm = TRUE)
+# Plot MA with extended y-axis limits
+plotMA(
+  AllDT_gene_DESeq_result, 
+  ylim = c(min(-3, min_lfc - 1), max(3, max_lfc + 1)),  # Extend y-limits to fit outliers
+  main = "MA plot with labeled genes"
+)
+# Identify genes with LFC > 2 or < -2
+high_lfc_genes <- AllDT_gene_DESeq_result[AllDT_gene_DESeq_result$log2FoldChange > 2, ]
+low_lfc_genes <- AllDT_gene_DESeq_result[AllDT_gene_DESeq_result$log2FoldChange < -2, ]
+# Add labels for high LFC genes
+# Check if there are high LFC genes
+if (nrow(high_lfc_genes) > 0) {
+  text(
+    x = high_lfc_genes$baseMean, 
+    y = high_lfc_genes$log2FoldChange, 
+    labels = rownames(high_lfc_genes), 
+    pos = 3, cex = 1.2, col = "blue"
+  )
+} else {
+  cat("No high LFC genes (log2FC > 2) found.\n")
+}
+
+# Check if there are low LFC genes
+if (nrow(low_lfc_genes) > 0) {
+  text(
+    x = low_lfc_genes$baseMean, 
+    y = low_lfc_genes$log2FoldChange, 
+    labels = rownames(low_lfc_genes), 
+    pos = 3, cex = 1.2, col = "red"
+  )
+} else {
+  cat("No low LFC genes (log2FC < -2) found.\n")
+}
+dev.off()
+```
+# Output result
+```{r}
+# DT genes
+#Filter out 0 count genes
+AllDT_gene_DESeq_result <- AllDT_gene_DESeq_result %>% as.data.frame() %>%
+  na.omit() 
+PRJNA764209_AllDT_gene_DESeq_result <- AllDT_gene_DESeq_result
+# Save the results to a tab delim file
+write.table(PRJNA764209_AllDT_gene_DESeq_result,
+            file = "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/PRJNA764209_DT_Gene_DE.txt",
+            quote = FALSE, sep = "\t", row.names = TRUE)
+#Filter significant result
+PRJNA764209_AllDT_gene_results_sig <- AllDT_gene_DESeq_result %>%
+filter(padj < 0.05)
+# Save the results to a tab delim file
+write.table(PRJNA764209_AllDT_gene_results_sig,
+            file = "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/PRJNA764209_sig_DT_Gene_DE.txt",
+            quote = FALSE, sep = "\t", row.names = TRUE)
+
+# DT Intergenic
+#Filter out 0 count genes
+AllDT_Intergenic_DESeq_result <- AllDT_Intergenic_DESeq_result %>% as.data.frame() %>%
+  na.omit() 
+PRJNA764209_AllDT_Intergenic_DESeq_result <- AllDT_Intergenic_DESeq_result
+# Save the results to a tab delim file
+write.table(PRJNA764209_AllDT_Intergenic_DESeq_result,
+            file = "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/PRJNA764209_Intergenic_DE.txt",
+            quote = FALSE, sep = "\t", row.names = TRUE)
+#Filter significant result
+PRJNA764209_AllDT_Intergenic_results_sig <- AllDT_Intergenic_DESeq_result %>%
+filter(padj < 0.05)
+# Save the results to a tab delim file
+write.table(PRJNA764209_AllDT_Intergenic_results_sig,
+            file = "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/PRJNA764209_sig_Intergenic_DE.txt",
+            quote = FALSE, sep = "\t", row.names = TRUE)
+```
+
+## Salt
+# PRJNA1084740
+```{r}
+#Create DESeq2 dataset
+dds <- DESeqDataSetFromMatrix(countData = PRJNA1084740_All_counts, colData = PRJNA1084740_sample_info, design = ~ condition)
+#Set the Factor level
+dds$condition <- relevel(dds$condition, ref = "Control")
+dds <- dds[rowSums(counts(dds)) >= 10,] # 10 is standard value for filter low counts
+#Run DESeq
+dds <- DESeq(dds)
+
+#Shrinkage the result for low count genes, have to do when your replicates and counts are low
+resLFC <- lfcShrink(dds, coef="condition_Treatment_vs_Control", type="apeglm")
+sum <- summary(resLFC)
+#Visualize result
+plotMA(resLFC)
+```
+# Generate normalized counts for heatmap
+```{r}
+PRJNA1084740_normalized_counts <- counts(dds, normalized = TRUE)
+```
+# Filter the DT intergenic
+```{r}
+Apeglm_Shrinkage <- resLFC %>% 
+  na.omit()
+AllDT_Intergenic_DESeq_result <- Apeglm_Shrinkage[rownames(Apeglm_Shrinkage) %in% Intergenic_ID, ]
+summary(AllDT_Intergenic_DESeq_result)
+```
+# Make MA Plot
+```{r}
+# Define the output path for the PDF
+output_path <- "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/Plots/PRJNA1084740_intergenic_MA_plot.pdf"
+# Open a PDF device with specified size (8x6 inches) suitable for print at 300 dpi
+pdf(file = output_path, width = 8, height = 6)  # Adjust width and height in inches
+# Find min and max LFC to dynamically adjust plot limits
+min_lfc <- min(AllDT_Intergenic_DESeq_result$log2FoldChange, na.rm = TRUE)
+max_lfc <- max(AllDT_Intergenic_DESeq_result$log2FoldChange, na.rm = TRUE)
+# Plot MA with extended y-axis limits
+plotMA(
+  AllDT_Intergenic_DESeq_result, 
+  ylim = c(min(-3, min_lfc - 1), max(3, max_lfc + 1)),  # Extend y-limits to fit outliers
+  main = "MA plot with labeled genes"
+)
+# Identify genes with LFC > 2 or < -2
+high_lfc_genes <- AllDT_Intergenic_DESeq_result[AllDT_Intergenic_DESeq_result$log2FoldChange > 2, ]
+low_lfc_genes <- AllDT_Intergenic_DESeq_result[AllDT_Intergenic_DESeq_result$log2FoldChange < -2, ]
+# Add labels for high LFC genes
+# Check if there are high LFC genes
+if (nrow(high_lfc_genes) > 0) {
+  text(
+    x = high_lfc_genes$baseMean, 
+    y = high_lfc_genes$log2FoldChange, 
+    labels = rownames(high_lfc_genes), 
+    pos = 3, cex = 1.2, col = "blue"
+  )
+} else {
+  cat("No high LFC genes (log2FC > 2) found.\n")
+}
+
+# Check if there are low LFC genes
+if (nrow(low_lfc_genes) > 0) {
+  text(
+    x = low_lfc_genes$baseMean, 
+    y = low_lfc_genes$log2FoldChange, 
+    labels = rownames(low_lfc_genes), 
+    pos = 3, cex = 1.2, col = "red"
+  )
+} else {
+  cat("No low LFC genes (log2FC < -2) found.\n")
+}
+dev.off()
+```
+# Filter the DT Genes
+```{r}
+Apeglm_Shrinkage <- resLFC %>% 
+  na.omit()
+AllDT_gene_DESeq_result <- Apeglm_Shrinkage[rownames(Apeglm_Shrinkage) %in% DT_Gene_ID, ]
+summary(AllDT_gene_DESeq_result)
+```
+## Make MA Plot
+```{r}
+# Define the output path for the PDF
+output_path <- "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/Plots/PRJNA1084740_Genes_MA_plot.pdf"
+# Open a PDF device with specified size (8x6 inches) suitable for print at 300 dpi
+pdf(file = output_path, width = 8, height = 6)  # Adjust width and height in inches
+# Find min and max LFC to dynamically adjust plot limits
+min_lfc <- min(AllDT_gene_DESeq_result$log2FoldChange, na.rm = TRUE)
+max_lfc <- max(AllDT_gene_DESeq_result$log2FoldChange, na.rm = TRUE)
+# Plot MA with extended y-axis limits
+plotMA(
+  AllDT_gene_DESeq_result, 
+  ylim = c(min(-3, min_lfc - 1), max(3, max_lfc + 1)),  # Extend y-limits to fit outliers
+  main = "MA plot with labeled genes"
+)
+# Identify genes with LFC > 2 or < -2
+high_lfc_genes <- AllDT_gene_DESeq_result[AllDT_gene_DESeq_result$log2FoldChange > 2, ]
+low_lfc_genes <- AllDT_gene_DESeq_result[AllDT_gene_DESeq_result$log2FoldChange < -2, ]
+# Add labels for high LFC genes
+# Check if there are high LFC genes
+if (nrow(high_lfc_genes) > 0) {
+  text(
+    x = high_lfc_genes$baseMean, 
+    y = high_lfc_genes$log2FoldChange, 
+    labels = rownames(high_lfc_genes), 
+    pos = 3, cex = 1.2, col = "blue"
+  )
+} else {
+  cat("No high LFC genes (log2FC > 2) found.\n")
+}
+
+# Check if there are low LFC genes
+if (nrow(low_lfc_genes) > 0) {
+  text(
+    x = low_lfc_genes$baseMean, 
+    y = low_lfc_genes$log2FoldChange, 
+    labels = rownames(low_lfc_genes), 
+    pos = 3, cex = 1.2, col = "red"
+  )
+} else {
+  cat("No low LFC genes (log2FC < -2) found.\n")
+}
+dev.off()
+```
+# Output result
+```{r}
+# DT genes
+#Filter out 0 count genes
+AllDT_gene_DESeq_result <- AllDT_gene_DESeq_result %>% as.data.frame() %>%
+  na.omit() 
+PRJNA1084740_AllDT_gene_DESeq_result <- AllDT_gene_DESeq_result
+# Save the results to a tab delim file
+write.table(PRJNA1084740_AllDT_gene_DESeq_result,
+            file = "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/PRJNA1084740_DT_Gene_DE.txt",
+            quote = FALSE, sep = "\t", row.names = TRUE)
+#Filter significant result
+PRJNA1084740_AllDT_gene_results_sig <- AllDT_gene_DESeq_result %>%
+filter(padj < 0.05)
+# Save the results to a tab delim file
+write.table(PRJNA1084740_AllDT_gene_results_sig,
+            file = "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/PRJNA1084740_sig_DT_Gene_DE.txt",
+            quote = FALSE, sep = "\t", row.names = TRUE)
+
+# DT Intergenic
+#Filter out 0 count genes
+AllDT_Intergenic_DESeq_result <- AllDT_Intergenic_DESeq_result %>% as.data.frame() %>%
+  na.omit() 
+PRJNA1084740_AllDT_Intergenic_DESeq_result <- AllDT_Intergenic_DESeq_result
+# Save the results to a tab delim file
+write.table(PRJNA1084740_AllDT_Intergenic_DESeq_result,
+            file = "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/PRJNA1084740_Intergenic_DE.txt",
+            quote = FALSE, sep = "\t", row.names = TRUE)
+
+#Filter significant result
+PRJNA1084740_AllDT_Intergenic_results_sig <- PRJNA1084740_AllDT_Intergenic_DESeq_result %>%
+filter(padj < 0.05)
+# Save the results to a tab delim file
+write.table(PRJNA1084740_AllDT_Intergenic_results_sig,
+            file = "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/PRJNA1084740_sig_Intergenic_DE.txt",
+            quote = FALSE, sep = "\t", row.names = TRUE)
+```
+
+# PRJNA822702
+```{r}
+#Create DESeq2 dataset
+dds <- DESeqDataSetFromMatrix(countData = PRJNA822702_All_counts, colData = PRJNA822702_sample_info, design = ~ condition)
+#Set the Factor level
+dds$condition <- relevel(dds$condition, ref = "Control")
+dds <- dds[rowSums(counts(dds)) >= 10,] # 10 is standard value for filter low counts
+#Run DESeq
+dds <- DESeq(dds)
+
+#Shrinkage the result for low count genes, have to do when your replicates and counts are low
+resLFC <- lfcShrink(dds, coef="condition_Treatment_vs_Control", type="apeglm")
+sum <- summary(resLFC)
+#Visualize result
+plotMA(resLFC)
+```
+# Generate normalized counts for heatmap
+```{r}
+PRJNA822702_normalized_counts <- counts(dds, normalized = TRUE)
+```
+# Filter the DT intergenic 
+```{r}
+Apeglm_Shrinkage <- resLFC %>% 
+  na.omit()
+AllDT_Intergenic_DESeq_result <- Apeglm_Shrinkage[rownames(Apeglm_Shrinkage) %in% Intergenic_ID, ]
+summary(AllDT_Intergenic_DESeq_result)
+```
+## Make MA Plot
+```{r}
+# Define the output path for the PDF
+output_path <- "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/Plots/PRJNA822702_intergenic_MA_plot.pdf"
+# Open a PDF device with specified size (8x6 inches) suitable for print at 300 dpi
+pdf(file = output_path, width = 8, height = 6)  # Adjust width and height in inches
+# Find min and max LFC to dynamically adjust plot limits
+min_lfc <- min(AllDT_Intergenic_DESeq_result$log2FoldChange, na.rm = TRUE)
+max_lfc <- max(AllDT_Intergenic_DESeq_result$log2FoldChange, na.rm = TRUE)
+# Plot MA with extended y-axis limits
+plotMA(
+  AllDT_Intergenic_DESeq_result, 
+  ylim = c(min(-3, min_lfc - 1), max(3, max_lfc + 1)),  # Extend y-limits to fit outliers
+  main = "MA plot with labeled genes"
+)
+# Identify genes with LFC > 2 or < -2
+high_lfc_genes <- AllDT_Intergenic_DESeq_result[AllDT_Intergenic_DESeq_result$log2FoldChange > 2, ]
+low_lfc_genes <- AllDT_Intergenic_DESeq_result[AllDT_Intergenic_DESeq_result$log2FoldChange < -2, ]
+# Add labels for high LFC genes
+# Check if there are high LFC genes
+if (nrow(high_lfc_genes) > 0) {
+  text(
+    x = high_lfc_genes$baseMean, 
+    y = high_lfc_genes$log2FoldChange, 
+    labels = rownames(high_lfc_genes), 
+    pos = 3, cex = 1.2, col = "blue"
+  )
+} else {
+  cat("No high LFC genes (log2FC > 2) found.\n")
+}
+
+# Check if there are low LFC genes
+if (nrow(low_lfc_genes) > 0) {
+  text(
+    x = low_lfc_genes$baseMean, 
+    y = low_lfc_genes$log2FoldChange, 
+    labels = rownames(low_lfc_genes), 
+    pos = 3, cex = 1.2, col = "red"
+  )
+} else {
+  cat("No low LFC genes (log2FC < -2) found.\n")
+}
+dev.off()
+```
+# Filter the DT Genes
+```{r}
+Apeglm_Shrinkage <- resLFC %>% 
+  na.omit()
+AllDT_gene_DESeq_result <- Apeglm_Shrinkage[rownames(Apeglm_Shrinkage) %in% DT_Gene_ID, ]
+summary(AllDT_gene_DESeq_result)
+```
+## Make MA Plot
+```{r}
+# Define the output path for the PDF
+output_path <- "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/Plots/PRJNA822702_Genes_MA_plot.pdf"
+# Open a PDF device with specified size (8x6 inches) suitable for print at 300 dpi
+pdf(file = output_path, width = 8, height = 6)  # Adjust width and height in inches
+# Find min and max LFC to dynamically adjust plot limits
+min_lfc <- min(AllDT_gene_DESeq_result$log2FoldChange, na.rm = TRUE)
+max_lfc <- max(AllDT_gene_DESeq_result$log2FoldChange, na.rm = TRUE)
+# Plot MA with extended y-axis limits
+plotMA(
+  AllDT_gene_DESeq_result, 
+  ylim = c(min(-3, min_lfc - 1), max(3, max_lfc + 1)),  # Extend y-limits to fit outliers
+  main = "MA plot with labeled genes"
+)
+# Identify genes with LFC > 2 or < -2
+high_lfc_genes <- AllDT_gene_DESeq_result[AllDT_gene_DESeq_result$log2FoldChange > 2, ]
+low_lfc_genes <- AllDT_gene_DESeq_result[AllDT_gene_DESeq_result$log2FoldChange < -2, ]
+# Add labels for high LFC genes
+# Check if there are high LFC genes
+if (nrow(high_lfc_genes) > 0) {
+  text(
+    x = high_lfc_genes$baseMean, 
+    y = high_lfc_genes$log2FoldChange, 
+    labels = rownames(high_lfc_genes), 
+    pos = 3, cex = 1.2, col = "blue"
+  )
+} else {
+  cat("No high LFC genes (log2FC > 2) found.\n")
+}
+
+# Check if there are low LFC genes
+if (nrow(low_lfc_genes) > 0) {
+  text(
+    x = low_lfc_genes$baseMean, 
+    y = low_lfc_genes$log2FoldChange, 
+    labels = rownames(low_lfc_genes), 
+    pos = 3, cex = 1.2, col = "red"
+  )
+} else {
+  cat("No low LFC genes (log2FC < -2) found.\n")
+}
+dev.off()
+```
+# Output result
+```{r}
+# DT genes
+#Filter out 0 count genes
+AllDT_gene_DESeq_result <- AllDT_gene_DESeq_result %>% as.data.frame() %>%
+  na.omit() 
+PRJNA822702_AllDT_gene_DESeq_result <- AllDT_gene_DESeq_result
+# Save the results to a tab delim file
+write.table(PRJNA822702_AllDT_gene_DESeq_result,
+            file = "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/PRJNA822702_DT_Gene_DE.txt",
+            quote = FALSE, sep = "\t", row.names = TRUE)
+#Filter significant result
+PRJNA822702_AllDT_gene_results_sig <- AllDT_gene_DESeq_result %>%
+filter(padj < 0.05)
+# Save the results to a tab delim file
+write.table(PRJNA822702_AllDT_gene_results_sig,
+            file = "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/PRJNA822702_sig_DT_Gene_DE.txt",
+            quote = FALSE, sep = "\t", row.names = TRUE)
+
+# DT Intergenic
+#Filter out 0 count genes
+AllDT_Intergenic_DESeq_result <- AllDT_Intergenic_DESeq_result %>% as.data.frame() %>%
+  na.omit() 
+PRJNA822702_AllDT_Intergenic_DESeq_result <- AllDT_Intergenic_DESeq_result
+# Save the results to a tab delim file
+write.table(PRJNA822702_AllDT_Intergenic_DESeq_result,
+            file = "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/PRJNA822702_Intergenic_DE.txt",
+            quote = FALSE, sep = "\t", row.names = TRUE)
+#Filter significant result
+PRJNA822702_AllDT_Intergenic_results_sig <- AllDT_Intergenic_DESeq_result %>%
+filter(padj < 0.05)
+# Save the results to a tab delim file
+write.table(PRJNA822702_AllDT_Intergenic_results_sig,
+            file = "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/PRJNA822702_sig_Intergenic_DE.txt",
+            quote = FALSE, sep = "\t", row.names = TRUE)
+```
+
+# Result for Salt treatment
+```{r}
+# Result 
+# DT genes
+PRJNA1084740_AllDT_gene_DESeq_result
+PRJNA822702_AllDT_gene_DESeq_result
+# DT Intergenic
+PRJNA822702_AllDT_Intergenic_DESeq_result
+PRJNA1084740_AllDT_Intergenic_DESeq_result
+```
+
+## Pseudomonas
+# PRJNA559134
+```{r}
+#Create DESeq2 dataset
+dds <- DESeqDataSetFromMatrix(countData = PRJNA559134_All_counts, colData = PRJNA559134_sample_info, design = ~ condition)
+#Set the Factor level
+dds$condition <- relevel(dds$condition, ref = "Control")
+dds <- dds[rowSums(counts(dds)) >= 10,] # 10 is standard value for filter low counts
+#Run DESeq
+dds <- DESeq(dds)
+
+#Shrinkage the result for low count genes, have to do when your replicates and counts are low
+resLFC <- lfcShrink(dds, coef="condition_Treatment_vs_Control", type="apeglm")
+sum <- summary(resLFC)
+#Visualize result
+plotMA(resLFC)
+```
+# Generate normalized counts for heatmap
+```{r}
+PRJNA559134_normalized_counts <- counts(dds, normalized = TRUE)
+```
+# Filter the DT intergenic
+```{r}
+Apeglm_Shrinkage <- resLFC %>% 
+  na.omit()
+AllDT_Intergenic_DESeq_result <- Apeglm_Shrinkage[rownames(Apeglm_Shrinkage) %in% Intergenic_ID, ]
+summary(AllDT_Intergenic_DESeq_result)
+```
+# Make MA Plot
+```{r}
+# Define the output path for the PDF
+output_path <- "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/Plots/PRJNA559134_intergenic_MA_plot.pdf"
+# Open a PDF device with specified size (8x6 inches) suitable for print at 300 dpi
+pdf(file = output_path, width = 8, height = 6)  # Adjust width and height in inches
+# Find min and max LFC to dynamically adjust plot limits
+min_lfc <- min(AllDT_Intergenic_DESeq_result$log2FoldChange, na.rm = TRUE)
+max_lfc <- max(AllDT_Intergenic_DESeq_result$log2FoldChange, na.rm = TRUE)
+# Plot MA with extended y-axis limits
+plotMA(
+  AllDT_Intergenic_DESeq_result, 
+  ylim = c(min(-3, min_lfc - 1), max(3, max_lfc + 1)),  # Extend y-limits to fit outliers
+  main = "MA plot with labeled genes"
+)
+# Identify genes with LFC > 2 or < -2
+high_lfc_genes <- AllDT_Intergenic_DESeq_result[AllDT_Intergenic_DESeq_result$log2FoldChange > 2, ]
+low_lfc_genes <- AllDT_Intergenic_DESeq_result[AllDT_Intergenic_DESeq_result$log2FoldChange < -2, ]
+# Add labels for high LFC genes
+# Check if there are high LFC genes
+if (nrow(high_lfc_genes) > 0) {
+  text(
+    x = high_lfc_genes$baseMean, 
+    y = high_lfc_genes$log2FoldChange, 
+    labels = rownames(high_lfc_genes), 
+    pos = 3, cex = 1.2, col = "blue"
+  )
+} else {
+  cat("No high LFC genes (log2FC > 2) found.\n")
+}
+
+# Check if there are low LFC genes
+if (nrow(low_lfc_genes) > 0) {
+  text(
+    x = low_lfc_genes$baseMean, 
+    y = low_lfc_genes$log2FoldChange, 
+    labels = rownames(low_lfc_genes), 
+    pos = 3, cex = 1.2, col = "red"
+  )
+} else {
+  cat("No low LFC genes (log2FC < -2) found.\n")
+}
+dev.off()
+```
+# Filter the DT Genes
+```{r}
+Apeglm_Shrinkage <- resLFC %>% 
+  na.omit()
+AllDT_gene_DESeq_result <- Apeglm_Shrinkage[rownames(Apeglm_Shrinkage) %in% DT_Gene_ID, ]
+summary(AllDT_gene_DESeq_result)
+```
+## Make MA Plot
+```{r}
+# Define the output path for the PDF
+output_path <- "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/Plots/PRJNA559134_Genes_MA_plot.pdf"
+# Open a PDF device with specified size (8x6 inches) suitable for print at 300 dpi
+pdf(file = output_path, width = 8, height = 6)  # Adjust width and height in inches
+# Find min and max LFC to dynamically adjust plot limits
+min_lfc <- min(AllDT_gene_DESeq_result$log2FoldChange, na.rm = TRUE)
+max_lfc <- max(AllDT_gene_DESeq_result$log2FoldChange, na.rm = TRUE)
+# Plot MA with extended y-axis limits
+plotMA(
+  AllDT_gene_DESeq_result, 
+  ylim = c(min(-3, min_lfc - 1), max(3, max_lfc + 1)),  # Extend y-limits to fit outliers
+  main = "MA plot with labeled genes"
+)
+# Identify genes with LFC > 2 or < -2
+high_lfc_genes <- AllDT_gene_DESeq_result[AllDT_gene_DESeq_result$log2FoldChange > 2, ]
+low_lfc_genes <- AllDT_gene_DESeq_result[AllDT_gene_DESeq_result$log2FoldChange < -2, ]
+# Add labels for high LFC genes
+# Check if there are high LFC genes
+if (nrow(high_lfc_genes) > 0) {
+  text(
+    x = high_lfc_genes$baseMean, 
+    y = high_lfc_genes$log2FoldChange, 
+    labels = rownames(high_lfc_genes), 
+    pos = 3, cex = 1.2, col = "blue"
+  )
+} else {
+  cat("No high LFC genes (log2FC > 2) found.\n")
+}
+
+# Check if there are low LFC genes
+if (nrow(low_lfc_genes) > 0) {
+  text(
+    x = low_lfc_genes$baseMean, 
+    y = low_lfc_genes$log2FoldChange, 
+    labels = rownames(low_lfc_genes), 
+    pos = 3, cex = 1.2, col = "red"
+  )
+} else {
+  cat("No low LFC genes (log2FC < -2) found.\n")
+}
+dev.off()
+```
+# Output result
+```{r}
+# DT genes
+#Filter out 0 count genes
+AllDT_gene_DESeq_result <- AllDT_gene_DESeq_result %>% as.data.frame() %>%
+  na.omit() 
+PRJNA559134_AllDT_gene_DESeq_result <- AllDT_gene_DESeq_result
+# Save the results to a tab delim file
+write.table(PRJNA559134_AllDT_gene_DESeq_result,
+            file = "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/PRJNA559134_DT_Gene_DE.txt",
+            quote = FALSE, sep = "\t", row.names = TRUE)
+#Filter significant result
+PRJNA559134_AllDT_gene_results_sig <- AllDT_gene_DESeq_result %>%
+filter(padj < 0.05)
+# Save the results to a tab delim file
+write.table(PRJNA559134_AllDT_gene_results_sig,
+            file = "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/PRJNA559134_sig_DT_Gene_DE.txt",
+            quote = FALSE, sep = "\t", row.names = TRUE)
+
+# DT Intergenic
+#Filter out 0 count genes
+AllDT_Intergenic_DESeq_result <- AllDT_Intergenic_DESeq_result %>% as.data.frame() %>%
+  na.omit() 
+PRJNA559134_AllDT_Intergenic_DESeq_result <- AllDT_Intergenic_DESeq_result
+# Save the results to a tab delim file
+write.table(PRJNA559134_AllDT_Intergenic_DESeq_result,
+            file = "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/PRJNA559134_Intergenic_DE.txt",
+            quote = FALSE, sep = "\t", row.names = TRUE)
+
+#Filter significant result
+PRJNA559134_AllDT_Intergenic_results_sig <- PRJNA559134_AllDT_Intergenic_DESeq_result %>%
+filter(padj < 0.05)
+# Save the results to a tab delim file
+write.table(PRJNA559134_AllDT_Intergenic_results_sig,
+            file = "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/PRJNA559134_sig_Intergenic_DE.txt",
+            quote = FALSE, sep = "\t", row.names = TRUE)
+```
+
+# PRJNA1040277
+```{r}
+#Create DESeq2 dataset
+dds <- DESeqDataSetFromMatrix(countData = PRJNA1040277_All_counts, colData = PRJNA1040277_sample_info, design = ~ condition)
+#Set the Factor level
+dds$condition <- relevel(dds$condition, ref = "Control")
+dds <- dds[rowSums(counts(dds)) >= 10,] # 10 is standard value for filter low counts
+#Run DESeq
+dds <- DESeq(dds)
+
+#Shrinkage the result for low count genes, have to do when your replicates and counts are low
+resLFC <- lfcShrink(dds, coef="condition_Treatment_vs_Control", type="apeglm")
+sum <- summary(resLFC)
+#Visualize result
+plotMA(resLFC)
+```
+# Generate normalized counts for heatmap
+```{r}
+PRJNA1040277_normalized_counts <- counts(dds, normalized = TRUE)
+```
+# Filter the DT intergenic 
+```{r}
+Apeglm_Shrinkage <- resLFC %>% 
+  na.omit()
+AllDT_Intergenic_DESeq_result <- Apeglm_Shrinkage[rownames(Apeglm_Shrinkage) %in% Intergenic_ID, ]
+summary(AllDT_Intergenic_DESeq_result)
+```
+## Make MA Plot
+```{r}
+# Define the output path for the PDF
+output_path <- "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/Plots/PRJNA1040277_intergenic_MA_plot.pdf"
+# Open a PDF device with specified size (8x6 inches) suitable for print at 300 dpi
+pdf(file = output_path, width = 8, height = 6)  # Adjust width and height in inches
+# Find min and max LFC to dynamically adjust plot limits
+min_lfc <- min(AllDT_Intergenic_DESeq_result$log2FoldChange, na.rm = TRUE)
+max_lfc <- max(AllDT_Intergenic_DESeq_result$log2FoldChange, na.rm = TRUE)
+# Plot MA with extended y-axis limits
+plotMA(
+  AllDT_Intergenic_DESeq_result, 
+  ylim = c(min(-3, min_lfc - 1), max(3, max_lfc + 1)),  # Extend y-limits to fit outliers
+  main = "MA plot with labeled genes"
+)
+# Identify genes with LFC > 2 or < -2
+high_lfc_genes <- AllDT_Intergenic_DESeq_result[AllDT_Intergenic_DESeq_result$log2FoldChange > 2, ]
+low_lfc_genes <- AllDT_Intergenic_DESeq_result[AllDT_Intergenic_DESeq_result$log2FoldChange < -2, ]
+# Add labels for high LFC genes
+# Check if there are high LFC genes
+if (nrow(high_lfc_genes) > 0) {
+  text(
+    x = high_lfc_genes$baseMean, 
+    y = high_lfc_genes$log2FoldChange, 
+    labels = rownames(high_lfc_genes), 
+    pos = 3, cex = 1.2, col = "blue"
+  )
+} else {
+  cat("No high LFC genes (log2FC > 2) found.\n")
+}
+
+# Check if there are low LFC genes
+if (nrow(low_lfc_genes) > 0) {
+  text(
+    x = low_lfc_genes$baseMean, 
+    y = low_lfc_genes$log2FoldChange, 
+    labels = rownames(low_lfc_genes), 
+    pos = 3, cex = 1.2, col = "red"
+  )
+} else {
+  cat("No low LFC genes (log2FC < -2) found.\n")
+}
+dev.off()
+```
+# Filter the DT Genes
+```{r}
+Apeglm_Shrinkage <- resLFC %>% 
+  na.omit()
+AllDT_gene_DESeq_result <- Apeglm_Shrinkage[rownames(Apeglm_Shrinkage) %in% DT_Gene_ID, ]
+summary(AllDT_gene_DESeq_result)
+```
+## Make MA Plot
+```{r}
+# Define the output path for the PDF
+output_path <- "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/Plots/PRJNA1040277_Genes_MA_plot.pdf"
+# Open a PDF device with specified size (8x6 inches) suitable for print at 300 dpi
+pdf(file = output_path, width = 8, height = 6)  # Adjust width and height in inches
+# Find min and max LFC to dynamically adjust plot limits
+min_lfc <- min(AllDT_gene_DESeq_result$log2FoldChange, na.rm = TRUE)
+max_lfc <- max(AllDT_gene_DESeq_result$log2FoldChange, na.rm = TRUE)
+# Plot MA with extended y-axis limits
+plotMA(
+  AllDT_gene_DESeq_result, 
+  ylim = c(min(-3, min_lfc - 1), max(3, max_lfc + 1)),  # Extend y-limits to fit outliers
+  main = "MA plot with labeled genes"
+)
+# Identify genes with LFC > 2 or < -2
+high_lfc_genes <- AllDT_gene_DESeq_result[AllDT_gene_DESeq_result$log2FoldChange > 2, ]
+low_lfc_genes <- AllDT_gene_DESeq_result[AllDT_gene_DESeq_result$log2FoldChange < -2, ]
+# Add labels for high LFC genes
+# Check if there are high LFC genes
+if (nrow(high_lfc_genes) > 0) {
+  text(
+    x = high_lfc_genes$baseMean, 
+    y = high_lfc_genes$log2FoldChange, 
+    labels = rownames(high_lfc_genes), 
+    pos = 3, cex = 1.2, col = "blue"
+  )
+} else {
+  cat("No high LFC genes (log2FC > 2) found.\n")
+}
+
+# Check if there are low LFC genes
+if (nrow(low_lfc_genes) > 0) {
+  text(
+    x = low_lfc_genes$baseMean, 
+    y = low_lfc_genes$log2FoldChange, 
+    labels = rownames(low_lfc_genes), 
+    pos = 3, cex = 1.2, col = "red"
+  )
+} else {
+  cat("No low LFC genes (log2FC < -2) found.\n")
+}
+dev.off()
+```
+# Output result
+```{r}
+# DT genes
+#Filter out 0 count genes
+AllDT_gene_DESeq_result <- AllDT_gene_DESeq_result %>% as.data.frame() %>%
+  na.omit() 
+PRJNA1040277_AllDT_gene_DESeq_result <- AllDT_gene_DESeq_result
+# Save the results to a tab delim file
+write.table(PRJNA1040277_AllDT_gene_DESeq_result,
+            file = "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/PRJNA1040277_DT_Gene_DE.txt",
+            quote = FALSE, sep = "\t", row.names = TRUE)
+#Filter significant result
+PRJNA1040277_AllDT_gene_results_sig <- AllDT_gene_DESeq_result %>%
+filter(padj < 0.05)
+# Save the results to a tab delim file
+write.table(PRJNA1040277_AllDT_gene_results_sig,
+            file = "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/PRJNA1040277_sig_DT_Gene_DE.txt",
+            quote = FALSE, sep = "\t", row.names = TRUE)
+
+# DT Intergenic
+#Filter out 0 count genes
+AllDT_Intergenic_DESeq_result <- AllDT_Intergenic_DESeq_result %>% as.data.frame() %>%
+  na.omit() 
+PRJNA1040277_AllDT_Intergenic_DESeq_result <- AllDT_Intergenic_DESeq_result
+# Save the results to a tab delim file
+write.table(PRJNA1040277_AllDT_Intergenic_DESeq_result,
+            file = "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/PRJNA1040277_Intergenic_DE.txt",
+            quote = FALSE, sep = "\t", row.names = TRUE)
+#Filter significant result
+PRJNA1040277_AllDT_Intergenic_results_sig <- AllDT_Intergenic_DESeq_result %>%
+filter(padj < 0.05)
+# Save the results to a tab delim file
+write.table(PRJNA1040277_AllDT_Intergenic_results_sig,
+            file = "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/PRJNA1040277_sig_Intergenic_DE.txt",
+            quote = FALSE, sep = "\t", row.names = TRUE)
+```
+
+# Result for Pseudomonas treatment
+```{r}
+# Result 
+# DT genes
+PRJNA559134_AllDT_gene_DESeq_result
+PRJNA1040277_AllDT_gene_DESeq_result
+# DT Intergenic
+PRJNA1040277_AllDT_Intergenic_DESeq_result
+PRJNA559134_AllDT_Intergenic_DESeq_result
+```
+
+### Heat and light, what cause DT DE
+# PRJNA989150
+```{r}
+#Create DESeq2 dataset
+dds <- DESeqDataSetFromMatrix(countData = PRJNA989150_All_counts, colData = PRJNA989150_sample_info, design = ~ condition)
+#Set the Factor level
+dds$condition <- relevel(dds$condition, ref = "Control")
+dds <- dds[rowSums(counts(dds)) >= 10,] # 10 is standard value for filter low counts
+#Run DESeq
+dds <- DESeq(dds)
+
+#Shrinkage the result for low count genes, have to do when your replicates and counts are low
+resLFC <- lfcShrink(dds, coef="condition_Treatment_vs_Control", type="apeglm")
+sum <- summary(resLFC)
+#Visualize result
+plotMA(resLFC)
+```
+# Generate normalized counts for heatmap
+```{r}
+PRJNA989150_normalized_counts <- counts(dds, normalized = TRUE)
+```
+# Filter the DT intergenic 
+```{r}
+Apeglm_Shrinkage <- resLFC %>% 
+  na.omit()
+AllDT_Intergenic_DESeq_result <- Apeglm_Shrinkage[rownames(Apeglm_Shrinkage) %in% Intergenic_ID, ]
+summary(AllDT_Intergenic_DESeq_result)
+```
+## Make MA Plot
+```{r}
+# Define the output path for the PDF
+output_path <- "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/Plots/PRJNA989150_intergenic_MA_plot.pdf"
+# Open a PDF device with specified size (8x6 inches) suitable for print at 300 dpi
+pdf(file = output_path, width = 8, height = 6)  # Adjust width and height in inches
+# Find min and max LFC to dynamically adjust plot limits
+min_lfc <- min(AllDT_Intergenic_DESeq_result$log2FoldChange, na.rm = TRUE)
+max_lfc <- max(AllDT_Intergenic_DESeq_result$log2FoldChange, na.rm = TRUE)
+# Plot MA with extended y-axis limits
+plotMA(
+  AllDT_Intergenic_DESeq_result, 
+  ylim = c(min(-3, min_lfc - 1), max(3, max_lfc + 1)),  # Extend y-limits to fit outliers
+  main = "MA plot with labeled genes"
+)
+# Identify genes with LFC > 2 or < -2
+high_lfc_genes <- AllDT_Intergenic_DESeq_result[AllDT_Intergenic_DESeq_result$log2FoldChange > 2, ]
+low_lfc_genes <- AllDT_Intergenic_DESeq_result[AllDT_Intergenic_DESeq_result$log2FoldChange < -2, ]
+# Add labels for high LFC genes
+# Check if there are high LFC genes
+if (nrow(high_lfc_genes) > 0) {
+  text(
+    x = high_lfc_genes$baseMean, 
+    y = high_lfc_genes$log2FoldChange, 
+    labels = rownames(high_lfc_genes), 
+    pos = 3, cex = 1.2, col = "blue"
+  )
+} else {
+  cat("No high LFC genes (log2FC > 2) found.\n")
+}
+
+# Check if there are low LFC genes
+if (nrow(low_lfc_genes) > 0) {
+  text(
+    x = low_lfc_genes$baseMean, 
+    y = low_lfc_genes$log2FoldChange, 
+    labels = rownames(low_lfc_genes), 
+    pos = 3, cex = 1.2, col = "red"
+  )
+} else {
+  cat("No low LFC genes (log2FC < -2) found.\n")
+}
+dev.off()
+```
+# Filter the DT Genes
+```{r}
+Apeglm_Shrinkage <- resLFC %>% 
+  na.omit()
+AllDT_gene_DESeq_result <- Apeglm_Shrinkage[rownames(Apeglm_Shrinkage) %in% DT_Gene_ID, ]
+summary(AllDT_gene_DESeq_result)
+```
+## Make MA Plot
+```{r}
+# Define the output path for the PDF
+output_path <- "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/Plots/PRJNA989150_Genes_MA_plot.pdf"
+# Open a PDF device with specified size (8x6 inches) suitable for print at 300 dpi
+pdf(file = output_path, width = 8, height = 6)  # Adjust width and height in inches
+# Find min and max LFC to dynamically adjust plot limits
+min_lfc <- min(AllDT_gene_DESeq_result$log2FoldChange, na.rm = TRUE)
+max_lfc <- max(AllDT_gene_DESeq_result$log2FoldChange, na.rm = TRUE)
+# Plot MA with extended y-axis limits
+plotMA(
+  AllDT_gene_DESeq_result, 
+  ylim = c(min(-3, min_lfc - 1), max(3, max_lfc + 1)),  # Extend y-limits to fit outliers
+  main = "MA plot with labeled genes"
+)
+# Identify genes with LFC > 2 or < -2
+high_lfc_genes <- AllDT_gene_DESeq_result[AllDT_gene_DESeq_result$log2FoldChange > 2, ]
+low_lfc_genes <- AllDT_gene_DESeq_result[AllDT_gene_DESeq_result$log2FoldChange < -2, ]
+# Add labels for high LFC genes
+# Check if there are high LFC genes
+if (nrow(high_lfc_genes) > 0) {
+  text(
+    x = high_lfc_genes$baseMean, 
+    y = high_lfc_genes$log2FoldChange, 
+    labels = rownames(high_lfc_genes), 
+    pos = 3, cex = 1.2, col = "blue"
+  )
+} else {
+  cat("No high LFC genes (log2FC > 2) found.\n")
+}
+
+# Check if there are low LFC genes
+if (nrow(low_lfc_genes) > 0) {
+  text(
+    x = low_lfc_genes$baseMean, 
+    y = low_lfc_genes$log2FoldChange, 
+    labels = rownames(low_lfc_genes), 
+    pos = 3, cex = 1.2, col = "red"
+  )
+} else {
+  cat("No low LFC genes (log2FC < -2) found.\n")
+}
+dev.off()
+```
+# Output result
+```{r}
+# DT genes
+#Filter out 0 count genes
+AllDT_gene_DESeq_result <- AllDT_gene_DESeq_result %>% as.data.frame() %>%
+  na.omit() 
+PRJNA989150_AllDT_gene_DESeq_result <- AllDT_gene_DESeq_result
+# Save the results to a tab delim file
+write.table(PRJNA989150_AllDT_gene_DESeq_result,
+            file = "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/PRJNA989150_DT_Gene_DE.txt",
+            quote = FALSE, sep = "\t", row.names = TRUE)
+#Filter significant result
+PRJNA989150_AllDT_gene_results_sig <- AllDT_gene_DESeq_result %>%
+filter(padj < 0.05)
+# Save the results to a tab delim file
+write.table(PRJNA989150_AllDT_gene_results_sig,
+            file = "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/PRJNA989150_sig_DT_Gene_DE.txt",
+            quote = FALSE, sep = "\t", row.names = TRUE)
+
+# DT Intergenic
+#Filter out 0 count genes
+AllDT_Intergenic_DESeq_result <- AllDT_Intergenic_DESeq_result %>% as.data.frame() %>%
+  na.omit() 
+PRJNA989150_AllDT_Intergenic_DESeq_result <- AllDT_Intergenic_DESeq_result
+# Save the results to a tab delim file
+write.table(PRJNA989150_AllDT_Intergenic_DESeq_result,
+            file = "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/PRJNA989150_Intergenic_DE.txt",
+            quote = FALSE, sep = "\t", row.names = TRUE)
+#Filter significant result
+PRJNA989150_AllDT_Intergenic_results_sig <- AllDT_Intergenic_DESeq_result %>%
+filter(padj < 0.05)
+# Save the results to a tab delim file
+write.table(PRJNA989150_AllDT_Intergenic_results_sig,
+            file = "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/PRJNA989150_sig_Intergenic_DE.txt",
+            quote = FALSE, sep = "\t", row.names = TRUE)
+```
+
+### Blue Light
+# PRJNA935048
+```{r}
+#Create DESeq2 dataset
+dds <- DESeqDataSetFromMatrix(countData = PRJNA935048_All_counts, colData = PRJNA935048_sample_info, design = ~ condition)
+#Set the Factor level
+dds$condition <- relevel(dds$condition, ref = "Control")
+dds <- dds[rowSums(counts(dds)) >= 10,] # 10 is standard value for filter low counts
+#Run DESeq
+dds <- DESeq(dds)
+
+#Shrinkage the result for low count genes, have to do when your replicates and counts are low
+resLFC <- lfcShrink(dds, coef="condition_Treatment_vs_Control", type="apeglm")
+sum <- summary(resLFC)
+#Visualize result
+plotMA(resLFC)
+```
+# Generate normalized counts for heatmap
+```{r}
+PRJNA935048_normalized_counts <- counts(dds, normalized = TRUE)
+```
+# Filter the DT intergenic 
+```{r}
+Apeglm_Shrinkage <- resLFC %>% 
+  na.omit()
+AllDT_Intergenic_DESeq_result <- Apeglm_Shrinkage[rownames(Apeglm_Shrinkage) %in% Intergenic_ID, ]
+summary(AllDT_Intergenic_DESeq_result)
+```
+## Make MA Plot
+```{r}
+# Define the output path for the PDF
+output_path <- "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/Plots/PRJNA935048_intergenic_MA_plot.pdf"
+# Open a PDF device with specified size (8x6 inches) suitable for print at 300 dpi
+pdf(file = output_path, width = 8, height = 6)  # Adjust width and height in inches
+# Find min and max LFC to dynamically adjust plot limits
+min_lfc <- min(AllDT_Intergenic_DESeq_result$log2FoldChange, na.rm = TRUE)
+max_lfc <- max(AllDT_Intergenic_DESeq_result$log2FoldChange, na.rm = TRUE)
+# Plot MA with extended y-axis limits
+plotMA(
+  AllDT_Intergenic_DESeq_result, 
+  ylim = c(min(-3, min_lfc - 1), max(3, max_lfc + 1)),  # Extend y-limits to fit outliers
+  main = "MA plot with labeled genes"
+)
+# Identify genes with LFC > 2 or < -2
+high_lfc_genes <- AllDT_Intergenic_DESeq_result[AllDT_Intergenic_DESeq_result$log2FoldChange > 2, ]
+low_lfc_genes <- AllDT_Intergenic_DESeq_result[AllDT_Intergenic_DESeq_result$log2FoldChange < -2, ]
+# Add labels for high LFC genes
+# Check if there are high LFC genes
+if (nrow(high_lfc_genes) > 0) {
+  text(
+    x = high_lfc_genes$baseMean, 
+    y = high_lfc_genes$log2FoldChange, 
+    labels = rownames(high_lfc_genes), 
+    pos = 3, cex = 1.2, col = "blue"
+  )
+} else {
+  cat("No high LFC genes (log2FC > 2) found.\n")
+}
+
+# Check if there are low LFC genes
+if (nrow(low_lfc_genes) > 0) {
+  text(
+    x = low_lfc_genes$baseMean, 
+    y = low_lfc_genes$log2FoldChange, 
+    labels = rownames(low_lfc_genes), 
+    pos = 3, cex = 1.2, col = "red"
+  )
+} else {
+  cat("No low LFC genes (log2FC < -2) found.\n")
+}
+dev.off()
+```
+# Filter the DT Genes
+```{r}
+Apeglm_Shrinkage <- resLFC %>% 
+  na.omit()
+AllDT_gene_DESeq_result <- Apeglm_Shrinkage[rownames(Apeglm_Shrinkage) %in% DT_Gene_ID, ]
+summary(AllDT_gene_DESeq_result)
+```
+## Make MA Plot
+```{r}
+# Define the output path for the PDF
+output_path <- "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/Plots/PRJNA935048_Genes_MA_plot.pdf"
+# Open a PDF device with specified size (8x6 inches) suitable for print at 300 dpi
+pdf(file = output_path, width = 8, height = 6)  # Adjust width and height in inches
+# Find min and max LFC to dynamically adjust plot limits
+min_lfc <- min(AllDT_gene_DESeq_result$log2FoldChange, na.rm = TRUE)
+max_lfc <- max(AllDT_gene_DESeq_result$log2FoldChange, na.rm = TRUE)
+# Plot MA with extended y-axis limits
+plotMA(
+  AllDT_gene_DESeq_result, 
+  ylim = c(min(-3, min_lfc - 1), max(3, max_lfc + 1)),  # Extend y-limits to fit outliers
+  main = "MA plot with labeled genes"
+)
+# Identify genes with LFC > 2 or < -2
+high_lfc_genes <- AllDT_gene_DESeq_result[AllDT_gene_DESeq_result$log2FoldChange > 2, ]
+low_lfc_genes <- AllDT_gene_DESeq_result[AllDT_gene_DESeq_result$log2FoldChange < -2, ]
+# Add labels for high LFC genes
+# Check if there are high LFC genes
+if (nrow(high_lfc_genes) > 0) {
+  text(
+    x = high_lfc_genes$baseMean, 
+    y = high_lfc_genes$log2FoldChange, 
+    labels = rownames(high_lfc_genes), 
+    pos = 3, cex = 1.2, col = "blue"
+  )
+} else {
+  cat("No high LFC genes (log2FC > 2) found.\n")
+}
+
+# Check if there are low LFC genes
+if (nrow(low_lfc_genes) > 0) {
+  text(
+    x = low_lfc_genes$baseMean, 
+    y = low_lfc_genes$log2FoldChange, 
+    labels = rownames(low_lfc_genes), 
+    pos = 3, cex = 1.2, col = "red"
+  )
+} else {
+  cat("No low LFC genes (log2FC < -2) found.\n")
+}
+dev.off()
+```
+# Output result
+```{r}
+# DT genes
+#Filter out 0 count genes
+AllDT_gene_DESeq_result <- AllDT_gene_DESeq_result %>% as.data.frame() %>%
+  na.omit() 
+PRJNA935048_AllDT_gene_DESeq_result <- AllDT_gene_DESeq_result
+# Save the results to a tab delim file
+write.table(PRJNA935048_AllDT_gene_DESeq_result,
+            file = "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/PRJNA935048_DT_Gene_DE.txt",
+            quote = FALSE, sep = "\t", row.names = TRUE)
+#Filter significant result
+PRJNA935048_AllDT_gene_results_sig <- AllDT_gene_DESeq_result %>%
+filter(padj < 0.05)
+# Save the results to a tab delim file
+write.table(PRJNA935048_AllDT_gene_results_sig,
+            file = "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/PRJNA935048_sig_DT_Gene_DE.txt",
+            quote = FALSE, sep = "\t", row.names = TRUE)
+
+# DT Intergenic
+#Filter out 0 count genes
+AllDT_Intergenic_DESeq_result <- AllDT_Intergenic_DESeq_result %>% as.data.frame() %>%
+  na.omit() 
+PRJNA935048_AllDT_Intergenic_DESeq_result <- AllDT_Intergenic_DESeq_result
+# Save the results to a tab delim file
+write.table(PRJNA935048_AllDT_Intergenic_DESeq_result,
+            file = "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/PRJNA935048_Intergenic_DE.txt",
+            quote = FALSE, sep = "\t", row.names = TRUE)
+#Filter significant result
+PRJNA935048_AllDT_Intergenic_results_sig <- AllDT_Intergenic_DESeq_result %>%
+filter(padj < 0.05)
+# Save the results to a tab delim file
+write.table(PRJNA935048_AllDT_Intergenic_results_sig,
+            file = "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/PRJNA935048_sig_Intergenic_DE.txt",
+            quote = FALSE, sep = "\t", row.names = TRUE)
+```
+
+########---------Final Result--------#########
+### Add Gene ID and Project ID to dataframes.
+```{r}
+# List of project names
+project_names <- c(
+  "PRJNA494179",
+  "PRJNA961167",
+  "PRJDB9856",
+  "PRJNA861282",
+  "PRJNA764209",
+  "PRJNA1084740",
+  "PRJNA822702",
+  "PRJNA559134",
+  "PRJNA1040277",
+  "PRJNA989150",
+  "PRJNA935048"
+)
+```
+### Generate final result tabel
+## DT genes DE tabel
+```{r}
+# Individual 
+# List of corresponding dataframes (assuming they are already loaded into R)
+project_dataframes <- list(
+  PRJNA494179_AllDT_gene_DESeq_result,
+  PRJNA961167_AllDT_gene_DESeq_result,
+  PRJDB9856_AllDT_gene_DESeq_result,
+  PRJNA861282_AllDT_gene_DESeq_result,
+  PRJNA764209_AllDT_gene_DESeq_result,
+  PRJNA1084740_AllDT_gene_DESeq_result,
+  PRJNA822702_AllDT_gene_DESeq_result,
+  PRJNA559134_AllDT_gene_DESeq_result,
+  PRJNA1040277_AllDT_gene_DESeq_result,
+  PRJNA989150_AllDT_gene_DESeq_result,
+  PRJNA935048_AllDT_gene_DESeq_result
+)
+# Iterate over each project
+for (i in seq_along(project_names)) {
+  # Add Gene_ID column using row names
+  project_dataframes[[i]]$DT_Gene_ID <- rownames(project_dataframes[[i]])
+  # Add Project column with the corresponding project name
+  project_dataframes[[i]]$Project <- project_names[i]
+}
+Combine_10_samples_DT_gene_DESeq_result <- do.call(rbind, project_dataframes)
+```
+
+### DT intergenic DE tabel
+## Individual
+```{r}
+# List of corresponding dataframes (assuming they are already loaded into R)
+project_dataframes <- list(
+  PRJNA494179_AllDT_Intergenic_DESeq_result,
+  PRJNA961167_AllDT_Intergenic_DESeq_result,
+  PRJDB9856_AllDT_Intergenic_DESeq_result,
+  PRJNA861282_AllDT_Intergenic_DESeq_result,
+  PRJNA764209_AllDT_Intergenic_DESeq_result,
+  PRJNA1084740_AllDT_Intergenic_DESeq_result,
+  PRJNA822702_AllDT_Intergenic_DESeq_result,
+  PRJNA559134_AllDT_Intergenic_DESeq_result,
+  PRJNA1040277_AllDT_Intergenic_DESeq_result,
+  PRJNA989150_AllDT_Intergenic_DESeq_result,
+  PRJNA935048_AllDT_Intergenic_DESeq_result
+  )
+# Iterate over each project
+for (i in seq_along(project_names)) {
+  # Add Gene_ID column using row names
+  project_dataframes[[i]]$DT_Gene_ID <- rownames(project_dataframes[[i]])
+  # Add Project column with the corresponding project name
+  project_dataframes[[i]]$Project <- project_names[i]
+}
+Combine_10_samples_DT_Intergenic_DESeq_result <- do.call(rbind, project_dataframes)
+```
+
+# Replace the Project Accession with Treatment
+```{r}
+# Define the mapping of Project IDs to Stress types
+project_to_stress <- c(
+  "PRJNA494179" = "Cold",
+  "PRJNA961167" = "Cold",
+  "PRJDB9856" = "Heat",
+  "PRJNA861282" = "Drought",
+  "PRJNA764209" = "Drought",
+  "PRJNA1084740" = "Salt",
+  "PRJNA822702" = "Salt",
+  "PRJNA559134" = "Pseudomonas",
+  "PRJNA1040277" = "Pseudomonas",
+  "PRJNA989150" = "Heat",
+  "PRJNA935048" = "Light"
+)
+
+# Replace Project IDs with Stress types
+Combine_10_samples_DT_gene_DESeq_result <- Combine_10_samples_DT_gene_DESeq_result %>%
+  mutate(Stress = project_to_stress[Project])
+Combine_10_samples_DT_Intergenic_DESeq_result <- Combine_10_samples_DT_Intergenic_DESeq_result %>%
+  mutate(Stress = project_to_stress[Project])
+
+# Combine_10_samples_DT_Intergenic_DESeq_result <- Combine_10_samples_DT_Intergenic_DESeq_result %>%
+#   separate(DT_Gene_ID, into = c("tRNA", "Gene_ID"), sep = "_")
+# Get two siginificant result
+Combine_all_samples_DT_gene_DESeq_sig_result <- Combine_10_samples_DT_gene_DESeq_result %>%
+   filter(padj < 0.05)
+Combine_all_samples_DT_Intergenic_DESeq_sig_result <- Combine_10_samples_DT_Intergenic_DESeq_result %>%
+   filter(padj < 0.05)
+
+```
+
+####### For the commands above, think about make all individula lines into a loop or function !!!!!!!!!
+
+### Output the result
+# Output Result
+```{r}
+# Gene
+write.table(Combine_10_samples_DT_gene_DESeq_result,
+            file = "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/Combine_all_samples_DT_gene_DESeq_result.txt",
+            quote = FALSE, sep = "\t", row.names = TRUE)
+
+write.table(Combine_all_samples_DT_gene_DESeq_sig_result,
+            file = "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/Combine_all_samples_DT_gene_DESeq_sig_result.txt",
+            quote = FALSE, sep = "\t", row.names = TRUE)
+# Intergenic 
+write.table(Combine_10_samples_DT_Intergenic_DESeq_result,
+            file = "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/Combine_all_samples_DT_Intergenic_DESeq_result.txt",
+            quote = FALSE, sep = "\t", row.names = TRUE)
+
+write.table(Combine_all_samples_DT_Intergenic_DESeq_sig_result,
+            file = "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/Combine_all_samples_DT_Intergenic_DESeq_sig_result.txt",
+            quote = FALSE, sep = "\t", row.names = TRUE)
+```
+
+
+###=============== Plotting the result ===============###
+# 1. Make a Volcano plot to show all DT intergenics and make circle to hightlight the treatment
+# 2. Make a heatmap for expression level in each samples. 
+# 3. Make a venn diagram show overlap genes 
+### Make Volcano plot for results of all datasets
+## Intergenic
+# Filter with significant
+```{r}
+# Add a column for significance status (padj < 0.05)
+Combine_10_samples_DT_Intergenic_Meta_result_sig <- Combine_all_samples_DT_Intergenic_DESeq_sig_result %>%
+  mutate(Significance = ifelse(padj < 0.05, Stress, "Not Significant"))
+custom_trans <- trans_new(
+  name = "custom_log1p",
+  transform = function(x) log1p(x) / 2,   # Adjust shrink rate by dividing log1p
+  inverse = function(x) expm1(x * 2)      # Corresponding inverse transformation
+)
+```
+# Output Result
+```{r}
+# Gene
+write.table(Combine_10_samples_DT_Intergenic_Meta_result_sig,
+            file = "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/Combine_10_samples_DT_Intergenic_Meta_result_sig.txt",
+            quote = FALSE, sep = "\t", row.names = TRUE)
+```
+# Create the volcano plot
+```{r}
+Combine_10_samples_DT_Intergenic_result_sig_plot <- ggplot(Combine_10_samples_DT_Intergenic_DESeq_result, aes(x = log2FoldChange, y = -log10(padj), color = Significance)) +
+  geom_point(alpha = 1, size = 0.3) +
+  scale_x_continuous(breaks = c(-4, -2, 0, 2, 4, 6, 8)) +
+  scale_y_continuous(trans = custom_trans, limits = c(0, NA)) +
+  scale_color_manual(values = c(
+    "Cold" = "#cab2d6",
+    "Heat" = "#1f78b4",
+    "Drought" = "#b2df8a",
+    "Salt" = "#fb9a99",
+    "Pseudomonas" = "#fdbf6f",
+    "Not Significant" = "gray40"
+  )) +
+  geom_vline(xintercept = c(-1, 1),
+             linetype = "dashed", size = 0.2, color = "black") +
+  # Add horizontal line for significance threshold at padj = 0.05
+  geom_hline(yintercept = -log10(0.05),
+             linetype = "dashed", size = 0.2, color = "black") +
+  # Add labels for the dashed lines
+  annotate("text", x = -1, y = max(-log10(Combine_all_samples_DT_Intergenic_DESeq_sig_result$padj), na.rm = TRUE),
+           label = "-1", hjust = 1.2, vjust = 1, size = 2, color = "black") +
+  annotate("text", x = 1, y = max(-log10(Combine_all_samples_DT_Intergenic_DESeq_sig_result$padj), na.rm = TRUE),
+           label = "1", hjust = -0.2, vjust = 1, size = 2, color = "black") +
+  annotate("text", x = 0, y = -log10(0.05),
+           label = "0.05", hjust = -2.5, vjust = -0.5, size = 2, color = "black") +
+  theme_bw() +
+  theme(panel.border = element_blank(), 
+  axis.line = element_line(colour = "black", linewidth= 0.2),
+  panel.grid.major = element_line(color = "gray90", size = 0.1), # Adjust major grid lines
+  panel.grid.minor = element_line(color = "gray90", size = 0.1),  # Adjust minor grid lines
+  axis.ticks.length = unit(0.05, "cm"), # Adjust tick length
+  axis.ticks = element_line(size = 0.2, color = "black"),
+  axis.text.x = element_text(size = 6),
+  axis.text.y = element_text(size = 6),
+  axis.title.x = element_text(size = 6),
+  axis.title.y = element_text(size = 6),
+  legend.text = element_text(size = 6),
+  legend.title = element_text(size = 6),
+  legend.position = "right") +
+  labs(
+    title = "",
+    x = "Log2 Fold Change",
+    y = "-Log10(padj)",
+    color = "Stress Type"
+  ) 
+print(Combine_10_samples_DT_Intergenic_result_sig_plot)
+```
+
+ggsave("F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/Combine_10_samples_DT_Intergenic_Meta_result_sig_no_label.pdf", plot = Combine_10_samples_DT_Intergenic_Meta_result_sig_plot, width = 85, height = 50, units = "mm", dpi = 300)
+```
+
+### Drawing a veen diagram to show the overlapping between treatment
+```{r}
+# Filterout no significant
+Combine_10_samples_DT_Intergenic_Meta_result_sig <- rownames_to_column(Combine_10_samples_DT_Intergenic_Meta_result_sig, var = "DT_ID")
+Combine_10_samples_DT_Intergenic_Meta_Filter_Sig <- Combine_10_samples_DT_Intergenic_Meta_result_sig %>%
+  filter(! Significance == "Not Significant")  %>%
+  dplyr::select(c("DT_ID", "baseMean", "log2FoldChange", "padj", "Gene_ID", "Stress")) %>%
+  unique() %>%
+  filter(log2FoldChange > 1 | log2FoldChange < -1)
+```
+# Create the list of DT_IDs for each stress type
+```{r}
+# Make a dataframe for Venn
+DE_DT_Intergenic_Venn <- Combine_10_samples_DT_Intergenic_Meta_Filter_Sig %>%
+  dplyr::select(c("DT_ID", "Gene_ID", "Stress")) %>%
+  unique()
+# Get unique stress types from your DE_DT_Intergenic_Venn dataframe
+stress_categories <- unique(DE_DT_Intergenic_Venn$Stress)
+# Initialize an empty list to hold gene IDs for each category
+venn_data_list <- list()
+# Populate the list
+for (stress in stress_categories) {
+  venn_data_list[[stress]] <- DE_DT_Intergenic_Venn %>%
+    filter(Stress == stress) %>%
+    pull(Gene_ID) %>%
+    unique() # Ensure only unique DT_IDs are added per stress category
+}
+num_sets <- length(venn_data_list)
+venn_colors_to_use <- c("#cab2d6", "#1f78b4", "#fdbf6f")[1:num_sets]
+```
+# Make a veen diagram to present the overlapping of Intergenic DTs
+```{r}
+Intergenic_DT_1_Fold_venn <- venn.diagram(
+  x = venn_data_list,
+  filename = NULL,
+  fill = venn_colors_to_use,
+  cex = 1,
+  alpha = 0.7,  # Lower opacity to help colors mix visually
+  cat.cex = 1,
+  cat.fontfamily = "sans",
+  margin = 0.1,  # Font size of category labels
+  fontfamily = "sans")
+
+pushViewport(viewport(y = 0.4))
+# Draw the diagram
+grid::grid.draw(Intergenic_DT_1_Fold_venn)
+ggsave("F:/PhD_Research/DEanalysis/NewResult_20_2_2025/Paper1All_Stress/Intergenic_UP_1.pdf", plot = Intergenic_DT_1_Fold_venn, width = 65, height = 65, units = "mm", dpi = 300)
+```
+
+
+## Gene
+# Filter with significant
+```{r}
+# Gene
+# Add a column for significance status (padj < 0.05)
+Combine_10_samples_DT_gene_Meta_result_sig <- Combine_10_samples_DT_gene_Meta_result %>%
+  mutate(Significance = ifelse(padj < 0.05, Stress, "Not Significant"))
+custom_trans <- trans_new(
+  name = "custom_log1p",
+  transform = function(x) log1p(x) / 2,   # Adjust shrink rate by dividing log1p
+  inverse = function(x) expm1(x * 2)      # Corresponding inverse transformation
+)
+```
+# Output Result
+```{r}
+# Gene
+write.table(Combine_10_samples_DT_gene_Meta_result_sig,
+            file = "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/Combine_10_samples_DT_gene_Meta_result_sig.txt",
+            quote = FALSE, sep = "\t", row.names = TRUE)
+```
+# Create the volcano plot
+```{r}
+Combine_10_samples_DT_gene_Meta_result_sig_plot <- ggplot(Combine_10_samples_DT_gene_Meta_result_sig, aes(x = log2FoldChange, y = -log10(padj), color = Significance)) +
+  geom_point(alpha = 1, size = 2) +
+  scale_y_continuous(trans = custom_trans, limits = c(0, NA)) +
+  scale_color_manual(values = c(
+    "Cold" = "#cab2d6",
+    "Heat" = "#1f78b4",
+    "Drought" = "#b2df8a",
+    "Salt" = "#fb9a99",
+    "Pseudomonas" = "#fdbf6f",
+    "Not Significant" = "black"
+  )) +
+  geom_vline(xintercept = c(-1, 1), 
+             linetype = "dashed", color = "black") +
+  # Add horizontal line for significance threshold at padj = 0.05
+  geom_hline(yintercept = -log10(0.05), 
+             linetype = "dashed", color = "black") +
+  theme_minimal() +
+  labs(
+    title = "",
+    x = "Log2 Fold Change",
+    y = "-Log10 (padj)",
+    color = "Stress Type"
+  ) +
+  theme(legend.position = "right") 
+print(Combine_10_samples_DT_gene_Meta_result_sig_plot)
+ggsave("F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/Meta_volcano.png", plot = Combine_10_samples_DT_Intergenic_Meta_result_sig_plot, width = 8, height = 6, dpi = 300)
+```
+
+### Make the expression heatmap for DE genes in each samples 
+```{r}
+ntd <- normTransform(dds)
+# Filter for genes in Intergenic_ID list
+filtered_genes <- assay(ntd)[rownames(assay(ntd)) %in% Intergenic_ID, ]
+df <- as.data.frame(colData(dds))
+# Generate the heatmap
+pheatmap(filtered_genes, 
+         cluster_rows = FALSE,   # Optionally cluster rows
+         show_rownames = TRUE,   # Show gene names
+         cluster_cols = FALSE,   # Optionally cluster columns
+         annotation_col = df,          # Column annotations
+         cellwidth = 14,               # Reduce the width of each cell
+         cellheight = 8,              # Increase the height of each cell
+         fontsize_row = 8,             # Adjust font size for row names (Gene IDs)
+         fontsize_col = 10,            # Adjust font size for column names         
+         color = colorRampPalette(c("#1f78b4", "white", "#e31a1c"))(51), # Color gradient
+         filename = "F:/PhD_Research/3rd_Chapter_Stresss/DEanalysis/Result21_07_2025/heatmap_Intergenic_ID4_coldPRJNA494179.png"
+         )
+
+```
+
